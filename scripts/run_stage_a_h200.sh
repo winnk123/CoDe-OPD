@@ -69,7 +69,7 @@ echo "[Preflight 2/3] Checking ${TASK} assets..."
 if [[ "${TASK}" == "webshop" ]]; then
   export WEBSHOP_DATA="${WEBSHOP_DATA:-${REPO_ROOT}/data/webshop}"
   export WEBSHOP_INDEX="${WEBSHOP_INDEX:-${WEBSHOP_DATA}/indexes}"
-  if [[ ! -f "${WEBSHOP_DATA}/items_shuffle_1000.json" || ! -d "${WEBSHOP_INDEX}" ]]; then
+  if [[ ! -f "${WEBSHOP_DATA}/items_shuffle_1000.json" || ! -f "${WEBSHOP_DATA}/index_manifest.json" || ! -d "${WEBSHOP_INDEX}" ]]; then
     if [[ "${AUTO_SETUP_WEBSHOP}" == "1" ]]; then
       echo "WebShop assets not found at ${WEBSHOP_DATA}; running scripts/setup_webshop.sh..."
       bash scripts/setup_webshop.sh --directory "${WEBSHOP_DATA}"

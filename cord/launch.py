@@ -196,10 +196,11 @@ def storage_budget_gib(args):
     if not small_model:
         return 100
     if args.mode == "evaluate":
-        return 4 if local else 12
+        return 8 if local else 16
     save_freq = args.save_freq if args.save_freq is not None else args.steps
     num_ckpts = (args.steps // save_freq) + (1 if args.steps % save_freq else 0) if save_freq > 0 else 1
-    return max(32, 16 + 10 * num_ckpts)
+    # Each 3B FSDP actor checkpoint is ~13 GiB (fp32 master weights) plus HF/runtime cache.
+    return max(64, 24 + 20 * num_ckpts)
 
 
 def validate_assets(args, entries):

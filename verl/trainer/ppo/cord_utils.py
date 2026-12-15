@@ -158,8 +158,8 @@ def compute_code_distillation_loss(
         post_crush_energy_ratio = (post_crush_energy * mask_f).sum() / total_d_energy
         mean_entropy = (h_det * mask_f).sum() / valid_tokens
 
-    surrogate_per_token = -c_t.to(student_log_probs.dtype) * student_log_probs + gamma_t.to(entropy.dtype) * entropy
-    surrogate_loss = agg_loss(loss_mat=surrogate_per_token, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+    surrogate_per_token = -c_t * student_log_probs.float() + gamma_t * entropy.float()
+    surrogate_loss = agg_loss(loss_mat=surrogate_per_token, loss_mask=response_mask.float(), loss_agg_mode=loss_agg_mode)
 
     code_metrics = {
         "actor/code_proj_tok_ratio": proj_tok_ratio.item(),

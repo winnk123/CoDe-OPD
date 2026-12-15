@@ -30,9 +30,13 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
         metrics_file = train_run / "metrics.jsonl"
         if metrics_file.is_file():
             rows = [json.loads(line) for line in metrics_file.read_text().splitlines() if line.strip()]
-            steps = [r.get("step") for r in rows]
-            if len(rows) < expected_steps or (steps and max(steps) < expected_steps):
-                errors.append(f"metrics.jsonl incomplete: {len(rows)} rows, max step={max(steps) if steps else None} (expected {expected_steps})")
+            train_rows = [r for r in rows if r.get("step", 0) >= 1]
+            train_steps = [r.get("step") for r in train_rows]
+            if len(train_rows) < expected_steps or (train_steps and max(train_steps) < expected_steps):
+                errors.append(
+                    f"metrics.jsonl incomplete: {len(train_rows)} train rows, max step="
+                    f"{max(train_steps) if train_steps else None} (expected {expected_steps})"
+                )
             bad_nan = [
                 (r.get("step"), k)
                 for r in rows
@@ -41,16 +45,16 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
             ]
             if bad_nan:
                 errors.append(f"Non-finite metrics found (first 5): {bad_nan[:5]}")
-            if method == "skillsd_code" and rows:
-                max_post_crush = max(r.get("actor/code_post_crush_energy_ratio", 0.0) for r in rows)
+            if method == "skillsd_code" and train_rows:
+                max_post_crush = max(r.get("actor/code_post_crush_energy_ratio", 0.0) for r in train_rows)
                 if max_post_crush > 1e-4:
                     errors.append(f"CoDe post_crush_energy_ratio too high: {max_post_crush}")
-                if "actor/code_proj_tok_ratio" not in rows[-1]:
+                if "actor/code_proj_tok_ratio" not in train_rows[-1]:
                     errors.append("Missing actor/code_proj_tok_ratio in metrics.jsonl")
-            if method == "skillsd_cord" and rows:
-                if "actor/cord_cosine" not in rows[-1]:
+            if method == "skillsd_cord" and train_rows:
+                if "actor/cord_cosine" not in train_rows[-1]:
                     errors.append("Missing actor/cord_cosine in metrics.jsonl")
-            if rows and "actor/actual_entropy_drift" not in rows[-1]:
+            if train_rows and "actor/actual_entropy_drift" not in train_rows[-1]:
                 warnings.append("Missing actor/actual_entropy_drift in metrics.jsonl")
 
     # 2. Mandatory checkpoints: Step 60 and Step 150 (or expected_steps)
