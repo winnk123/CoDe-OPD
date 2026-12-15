@@ -18,8 +18,9 @@ from .storage import preflight
 
 # Byte-identical WebShop assets, pinned to the public MIT-licensed mirror.
 # Provenance: https://huggingface.co/datasets/sparklabutah/timewarp-env-data
+_HF_ENDPOINT = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 SOURCE_BASE = (
-    "https://huggingface.co/datasets/sparklabutah/timewarp-env-data/resolve/"
+    f"{_HF_ENDPOINT}/datasets/sparklabutah/timewarp-env-data/resolve/"
     "bfed490a8b4b5dae94b126be6105b84445dcbc4b/webshop/"
 )
 FILES = {

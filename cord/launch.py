@@ -220,7 +220,7 @@ def validate_assets(args, entries):
         raise ValueError("Benchmark assets are missing; follow README setup instructions: " + ", ".join(missing[:3]))
 
 
-def runtime_env(output):
+def runtime_env(output, run_dir=None):
     env = os.environ.copy()
     runtime = output / ".runtime"
     temporary = ROOT / "t" / hashlib.sha256(str(output).encode()).hexdigest()[:8]
@@ -251,6 +251,8 @@ def runtime_env(output):
     env.setdefault("VLLM_USE_V1", "0")
     env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
     env["TOKENIZERS_PARALLELISM"] = "false"
+    if run_dir is not None:
+        env["CODE_OPD_METRICS_JSONL"] = str(run_dir / "metrics.jsonl")
     return env
 
 
@@ -285,6 +287,7 @@ def execute(cmd, env, output, run_dir, budget):
                 if written < log_limit:
                     text = line[:log_limit - written]
                     log.write(text)
+                    log.flush()
                     written += len(text.encode("utf-8"))
             result = proc.wait()
         except KeyboardInterrupt:
@@ -352,7 +355,7 @@ def main():
                   "source_sha256": sources}, indent=2) + "\n")
     from .prepare import prepare
     prepare(run_dir / "data", train_size, val_size)
-    env = runtime_env(args.output_dir)
+    env = runtime_env(args.output_dir, run_dir=run_dir)
     execute(cmd, env, args.output_dir, run_dir, budget)
     print(f"Completed. Run records: {run_dir}")
 

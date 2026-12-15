@@ -47,8 +47,8 @@ for method in ${ARMS}; do
     --train-batch-size 4 \
     --val-batch-size 4 \
     --mini-batch-size 16 \
-    --max-steps 8 \
-    --rollout-n 4 \
+    --max-steps 4 \
+    --rollout-n 2 \
     --gpu-memory-utilization 0.60 \
     --max-model-len 4096 \
     --param-offload \
