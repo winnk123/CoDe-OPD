@@ -12,7 +12,7 @@ import sys
 import threading
 import uuid
 
-from .recipes import METHODS, MODEL, TASKS
+from .recipes import METHOD_SPECS, METHODS, MODEL, PROJECTION_MODES, TASKS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,11 +22,35 @@ def parser():
     p.add_argument("mode", choices=("train", "evaluate"))
     p.add_argument("--task", choices=TASKS, required=True)
     p.add_argument("--method", choices=METHODS, required=True)
+    p.add_argument(
+        "--projection",
+        choices=PROJECTION_MODES,
+        default=None,
+        help="Optional override for distillation projection mode (none, cord, code).",
+    )
+    p.add_argument("--code-eps", type=float, default=1e-8, help="Numerical stability epsilon for CoDe projection.")
     p.add_argument("--model", default=MODEL, help="Model identifier or local model directory.")
     p.add_argument("--gpus", type=int, default=8)
     p.add_argument("--tensor-parallel", type=int, default=2)
     p.add_argument("--micro-batch-size", type=int, default=4, help="Memory control for actor forward/backward.")
     p.add_argument("--logprob-micro-batch-size", type=int, default=4, help="Memory control for scoring.")
+    p.add_argument("--steps", type=int, default=150, help="Total training steps (default: 150).")
+    p.add_argument("--save-freq", type=int, default=None, help="Checkpoint save interval (default: --steps).")
+    p.add_argument("--test-freq", type=int, default=5, help="Validation interval in steps (default: 5).")
+    p.add_argument("--train-batch-size", type=int, default=16, help="Prompts per training step (default: 16).")
+    p.add_argument("--val-batch-size", type=int, default=None, help="Validation prompts (default: 128 train / task final_size eval).")
+    p.add_argument("--mini-batch-size", type=int, default=None, help="PPO mini-batch size (default: task recipe).")
+    p.add_argument("--max-steps", type=int, default=None, help="Max environment interaction turns (default: task recipe).")
+    p.add_argument("--rollout-n", type=int, default=8, help="GRPO group size per prompt (default: 8).")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.6, help="vLLM GPU memory utilization (default: 0.6).")
+    p.add_argument("--max-model-len", type=int, default=None, help="Optional vLLM max_model_len / max_num_batched_tokens cap.")
+    p.add_argument("--param-offload", action="store_true", help="Enable FSDP actor parameter offload.")
+    p.add_argument("--optimizer-offload", action="store_true", help="Enable FSDP actor optimizer offload.")
+    p.add_argument("--enforce-eager", action="store_true", help="Disable vLLM CUDA graph capture (faster startup for smoke tests).")
+    p.add_argument("--no-val-before-train", action="store_true", help="Skip step-0 validation (useful for quick smoke tests).")
+    p.add_argument("--logger", default="console", help="Comma-separated verl logger backends (e.g. console or console,wandb).")
+    p.add_argument("--project-name", default="code-opd-stage-a", help="Experiment tracking project name.")
+    p.add_argument("--experiment-name", default=None, help="Experiment run name.")
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--checkpoint", type=Path, help="Evaluation checkpoint directory global_step_N.")
     return p
@@ -42,10 +66,19 @@ def _override(key, value):
 
 def plan(args, run_dir):
     cfg = TASKS[args.task]
+    spec = METHOD_SPECS[args.method]
+    recipe = spec["recipe"]
+    projection_mode = args.projection or spec["projection_mode"]
     training = args.mode == "train"
-    steps = 150
-    train_size = 16
-    val_size = 128 if training else cfg["final_size"]
+    steps = args.steps
+    save_freq = args.save_freq if args.save_freq is not None else steps
+    train_size = args.train_batch_size
+    val_size = args.val_batch_size if args.val_batch_size is not None else (128 if training else cfg["final_size"])
+    mini_batch = args.mini_batch_size if args.mini_batch_size is not None else cfg["mini_batch"]
+    max_steps = args.max_steps if args.max_steps is not None else cfg["max_steps"]
+    logger_backends = [item.strip() for item in args.logger.split(",") if item.strip()]
+    logger_override = "trainer.logger=[" + ",".join(logger_backends) + "]"
+    exp_name = args.experiment_name or f"{args.task}-{args.method}"
     manifest = ROOT / "manifests" / cfg["validation" if training else "test"]
     if not manifest.is_file():
         raise ValueError(f"Missing bundled manifest: {manifest.name}")
@@ -61,7 +94,9 @@ def plan(args, run_dir):
     values = {
         "algorithm.adv_estimator": "grpo",
         "algorithm.use_kl_in_reward": False,
-        "+algorithm.cord.recipe": args.method,
+        "+algorithm.cord.recipe": recipe,
+        "+algorithm.cord.projection_mode": projection_mode,
+        "+algorithm.cord.code_eps": args.code_eps,
         "+algorithm.cord.skills_dir": str(ROOT / "skills" / args.task),
         "data.train_files": str(run_dir / "data/train.parquet"),
         "data.val_files": str(run_dir / "data/test.parquet"),
@@ -78,21 +113,21 @@ def plan(args, run_dir):
         "actor_rollout_ref.model.enable_gradient_checkpointing": True,
         "actor_rollout_ref.actor.optim.lr": 1e-6,
         "actor_rollout_ref.actor.checkpoint.contents": ["model", "extra"],
-        "actor_rollout_ref.actor.ppo_mini_batch_size": cfg["mini_batch"],
+        "actor_rollout_ref.actor.ppo_mini_batch_size": mini_batch,
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": args.micro_batch_size,
         "actor_rollout_ref.actor.use_kl_loss": True,
         "actor_rollout_ref.actor.kl_loss_coef": 0.01,
         "actor_rollout_ref.actor.kl_loss_type": "low_var_kl",
-        "actor_rollout_ref.actor.fsdp_config.param_offload": False,
-        "actor_rollout_ref.actor.fsdp_config.optimizer_offload": False,
+        "actor_rollout_ref.actor.fsdp_config.param_offload": args.param_offload,
+        "actor_rollout_ref.actor.fsdp_config.optimizer_offload": args.optimizer_offload,
         "actor_rollout_ref.actor.use_invalid_action_penalty": True,
         "actor_rollout_ref.actor.invalid_action_penalty_coef": 0.1,
         "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": args.logprob_micro_batch_size,
         "actor_rollout_ref.rollout.tensor_model_parallel_size": args.tensor_parallel,
         "actor_rollout_ref.rollout.name": "vllm",
-        "actor_rollout_ref.rollout.gpu_memory_utilization": 0.6,
+        "actor_rollout_ref.rollout.gpu_memory_utilization": args.gpu_memory_utilization,
         "actor_rollout_ref.rollout.enable_chunked_prefill": False,
-        "actor_rollout_ref.rollout.enforce_eager": False,
+        "actor_rollout_ref.rollout.enforce_eager": args.enforce_eager,
         "actor_rollout_ref.rollout.free_cache_engine": False,
         "actor_rollout_ref.rollout.val_kwargs.temperature": 0.0 if training else 0.4,
         "actor_rollout_ref.rollout.val_kwargs.do_sample": not training,
@@ -103,31 +138,34 @@ def plan(args, run_dir):
         "actor_rollout_ref.ref.fsdp_config.param_offload": True,
         "env.env_name": cfg["env"],
         "env.seed": 0,
-        "env.max_steps": cfg["max_steps"],
+        "env.max_steps": max_steps,
         "env.history_length": 2,
-        "env.rollout.n": 8,
+        "env.rollout.n": args.rollout_n,
         "env.resources_per_worker.num_cpus": 0.1,
         f"+env.{args.task}.fixed_val": True,
         f"+env.{args.task}." + ("eval_manifest" if args.task == "alfworld" else "val_goal_manifest"): str(manifest),
         "trainer.critic_warmup": 0,
-        "trainer.logger": "[console]",
-        "trainer.project_name": "cord",
-        "trainer.experiment_name": f"{args.task}-{args.method}",
+        "trainer.logger": logger_override,
+        "trainer.project_name": args.project_name,
+        "trainer.experiment_name": exp_name,
         "trainer.n_gpus_per_node": args.gpus,
         "trainer.nnodes": 1,
         "trainer.ray_wait_register_center_timeout": 600,
-        "trainer.save_freq": steps if training else -1,
+        "trainer.save_freq": save_freq if training else -1,
         "trainer.resume_mode": "disable" if training else "resume_path",
         "trainer.default_local_dir": str(args.output_dir / "checkpoints"),
         "trainer.val_only": not training,
         "trainer.val_repeat_n": 1 if training else 4,
-        "trainer.test_freq": 5 if training else -1,
+        "trainer.test_freq": args.test_freq if training else -1,
         "trainer.total_epochs": steps,
-        "trainer.val_before_train": True,
+        "trainer.val_before_train": (not args.no_val_before_train) if training else True,
         "+trainer.evaluation_output_dir": str(run_dir / "evaluation"),
         "hydra.run.dir": str(run_dir / "hydra"),
         "hydra.job.chdir": False,
     }
+    if args.max_model_len is not None:
+        values["actor_rollout_ref.rollout.max_model_len"] = args.max_model_len
+        values["actor_rollout_ref.rollout.max_num_batched_tokens"] = args.max_model_len
     if args.task == "webshop":
         values["env.webshop.use_small"] = True
         values["env.webshop.human_goals"] = False
@@ -135,7 +173,7 @@ def plan(args, run_dir):
         values["trainer.resume_from_path"] = str(checkpoint)
     cmd = [sys.executable, "-m", "verl.trainer.main_cord"]
     cmd += [_override(k, v) for k, v in values.items() if k != "trainer.logger"]
-    cmd.append("trainer.logger=[console]")
+    cmd.append(logger_override)
     return cmd, entries[:val_size], train_size, val_size, checkpoint, values
 
 
@@ -159,7 +197,9 @@ def storage_budget_gib(args):
         return 100
     if args.mode == "evaluate":
         return 4 if local else 12
-    return 32
+    save_freq = args.save_freq if args.save_freq is not None else args.steps
+    num_ckpts = (args.steps // save_freq) + (1 if args.steps % save_freq else 0) if save_freq > 0 else 1
+    return max(32, 16 + 10 * num_ckpts)
 
 
 def validate_assets(args, entries):
@@ -208,6 +248,8 @@ def runtime_env(output):
     env["RAY_USAGE_STATS_ENABLED"] = "0"
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["VLLM_DO_NOT_TRACK"] = "1"
+    env.setdefault("VLLM_USE_V1", "0")
+    env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
     env["TOKENIZERS_PARALLELISM"] = "false"
     return env
 
@@ -265,7 +307,7 @@ def main():
         p.error("GPU, tensor-parallel and micro-batch counts must be positive.")
     if args.gpus % args.tensor_parallel:
         p.error("--gpus must be divisible by --tensor-parallel.")
-    minibatch = TASKS[args.task]["mini_batch"]
+    minibatch = args.mini_batch_size if args.mini_batch_size is not None else TASKS[args.task]["mini_batch"]
     if minibatch % (args.gpus * args.micro_batch_size):
         p.error("PPO mini-batch must divide evenly across GPUs and actor micro-batches.")
     if args.checkpoint and args.mode != "evaluate":

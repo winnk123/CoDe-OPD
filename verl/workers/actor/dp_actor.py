@@ -72,11 +72,16 @@ class DataParallelPPOActor(BasePPOActor):
         )
         self.device_name = get_device_name()
 
-    def _forward_micro_batch(self, micro_batch, temperature, calculate_entropy=False) -> Tuple[torch.Tensor, torch.Tensor]:
+    def _forward_micro_batch(
+        self, micro_batch, temperature, calculate_entropy=False, calculate_code_stats=False
+    ):
         """
         Returns:
-            entropy: # (bs, response_len)
-            log_probs: # (bs, response_len)
+            When calculate_code_stats is False:
+                (entropy, log_probs) each of shape (bs, response_len)
+            When calculate_code_stats is True:
+                (entropy, log_probs, code_stats) where code_stats holds detached
+                per-token fp32 tensors (dot_q_h, h_norm2, q_norm2) of shape (bs, response_len).
         """
         response_length = micro_batch["responses"].size(-1)
         multi_modal_inputs = {}
@@ -90,6 +95,7 @@ class DataParallelPPOActor(BasePPOActor):
             attention_mask = micro_batch["attention_mask"]
             position_ids = micro_batch["position_ids"]
             entropy = None
+            code_stats = None
             if position_ids.dim() == 3:  # qwen2vl mrope
                 position_ids = position_ids.transpose(0, 1)  # (bsz, 4, seqlen) -> (4, bsz, seqlen)
 
@@ -146,6 +152,8 @@ class DataParallelPPOActor(BasePPOActor):
                 )  # prevent model thinks we are generating
 
                 if self.use_fused_kernels:
+                    if calculate_code_stats:
+                        raise NotImplementedError("CoDe logit projection requires use_fused_kernels=False.")
                     log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
                     entropy_rmpad = output.entropy.squeeze(0)  # (total_nnz,)
                 else:
@@ -154,7 +162,7 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
-                    if calculate_entropy:
+                    if calculate_entropy or calculate_code_stats:
                         inplace_backward = False
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
@@ -162,9 +170,49 @@ class DataParallelPPOActor(BasePPOActor):
                         inplace_backward=inplace_backward,
                     )
 
-                    # compute entropy
-                    if calculate_entropy:
-                        entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
+                    if (calculate_entropy or calculate_code_stats) and not self.use_ulysses_sp:
+                        # Compute entropy & CoDe vocab stats ONLY on response tokens to save VRAM & compute.
+                        seq_pos = indices % seqlen
+                        resp_start = seqlen - response_length - 1
+                        resp_end = seqlen - 1
+                        is_resp_pos = (seq_pos >= resp_start) & (seq_pos < resp_end)
+                        resp_rmpad_idx = torch.nonzero(is_resp_pos, as_tuple=False).squeeze(-1)
+                        resp_logits = logits_rmpad[resp_rmpad_idx]
+                        b_idx = indices[resp_rmpad_idx] // seqlen
+                        r_idx = seq_pos[resp_rmpad_idx] - resp_start
+
+                        if calculate_entropy:
+                            resp_entropy = verl_F.entropy_from_logits(resp_logits)
+                            entropy = torch.zeros(
+                                (batch_size, response_length),
+                                device=resp_entropy.device,
+                                dtype=resp_entropy.dtype,
+                            ).index_put((b_idx, r_idx), resp_entropy)
+
+                        if calculate_code_stats:
+                            from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
+
+                            r_dot_q_h, r_h_norm2, r_q_norm2 = compute_code_vocab_stats(resp_logits)
+                            code_stats = {}
+                            for stat_key, stat_vals in (
+                                ("dot_q_h", r_dot_q_h),
+                                ("h_norm2", r_h_norm2),
+                                ("q_norm2", r_q_norm2),
+                            ):
+                                buf = torch.zeros(
+                                    (batch_size, response_length),
+                                    device=stat_vals.device,
+                                    dtype=stat_vals.dtype,
+                                )
+                                buf[b_idx, r_idx] = stat_vals
+                                code_stats[stat_key] = buf
+                    else:
+                        if calculate_entropy:
+                            entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)  # ((total_nnz / sp) + pad)
+                        if calculate_code_stats:
+                            from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
+
+                            dot_q_h_rmpad, h_norm2_rmpad, q_norm2_rmpad = compute_code_vocab_stats(logits_rmpad)
 
                 # gather log_prob if sp > 1
                 if self.use_ulysses_sp:
@@ -175,21 +223,46 @@ class DataParallelPPOActor(BasePPOActor):
                         unpad_dim=0,
                         padding_size=pad_size,
                     )
-                    if calculate_entropy:
+                    if calculate_entropy and entropy is None:
                         entropy_rmpad = gather_outpus_and_unpad(
                             entropy_rmpad,
                             gather_dim=0,
                             unpad_dim=0,
                             padding_size=pad_size,
                         )
+                    if calculate_code_stats and code_stats is None:
+                        dot_q_h_rmpad = gather_outpus_and_unpad(
+                            dot_q_h_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
+                        )
+                        h_norm2_rmpad = gather_outpus_and_unpad(
+                            h_norm2_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
+                        )
+                        q_norm2_rmpad = gather_outpus_and_unpad(
+                            q_norm2_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
+                        )
                 # pad back to (bsz, seqlen)
-                if calculate_entropy:
+                if calculate_entropy and entropy is None:
                     full_entropy = pad_input(
                         hidden_states=entropy_rmpad.unsqueeze(-1),
                         indices=indices,
                         batch=batch_size,
                         seqlen=seqlen,
                     )
+                    entropy = full_entropy.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
+                if calculate_code_stats and code_stats is None:
+                    code_stats = {}
+                    for stat_key, stat_rmpad in (
+                        ("dot_q_h", dot_q_h_rmpad),
+                        ("h_norm2", h_norm2_rmpad),
+                        ("q_norm2", q_norm2_rmpad),
+                    ):
+                        full_stat = pad_input(
+                            hidden_states=stat_rmpad.unsqueeze(-1),
+                            indices=indices,
+                            batch=batch_size,
+                            seqlen=seqlen,
+                        )
+                        code_stats[stat_key] = full_stat.squeeze(-1)[:, -response_length - 1 : -1]
                 full_log_probs = pad_input(
                     hidden_states=log_probs.unsqueeze(-1),
                     indices=indices,
@@ -198,8 +271,6 @@ class DataParallelPPOActor(BasePPOActor):
                 )
 
                 # only return response part:
-                if calculate_entropy:
-                    entropy = full_entropy.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
                 log_probs = full_log_probs.squeeze(-1)[:, -response_length - 1 : -1]  # (bsz, response_length)
 
             else:  # not using rmpad and no ulysses sp
@@ -216,6 +287,8 @@ class DataParallelPPOActor(BasePPOActor):
                 )  # prevent model thinks we are generating
 
                 if self.use_fused_kernels:
+                    if calculate_code_stats:
+                        raise NotImplementedError("CoDe logit projection requires use_fused_kernels=False.")
                     log_probs = output.log_probs[:, -response_length - 1 : -1]
                     entropy = output.entropy[:, -response_length - 1 : -1]  # (bsz, response_length)
 
@@ -227,7 +300,19 @@ class DataParallelPPOActor(BasePPOActor):
                     log_probs = logprobs_from_logits(logits, micro_batch["responses"])
                     if calculate_entropy:
                         entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
+                    if calculate_code_stats:
+                        from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
 
+                        bsz_l, resp_l, vocab_l = logits.shape
+                        d_qh, h_n2, q_n2 = compute_code_vocab_stats(logits.reshape(-1, vocab_l))
+                        code_stats = {
+                            "dot_q_h": d_qh.view(bsz_l, resp_l),
+                            "h_norm2": h_n2.view(bsz_l, resp_l),
+                            "q_norm2": q_n2.view(bsz_l, resp_l),
+                        }
+
+            if calculate_code_stats:
+                return entropy, log_probs, code_stats
             return entropy, log_probs
 
     def _clone_param_grads(self, parameters):
@@ -338,12 +423,22 @@ class DataParallelPPOActor(BasePPOActor):
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         multi_turn = data.meta_info.get("multi_turn", False)
 
-        from verl.trainer.ppo.cord_utils import CORD_RECIPES, combine_cord_gradients, compute_cord_loss
+        from verl.trainer.ppo.cord_utils import (
+            CORD_RECIPES,
+            VALID_PROJECTION_MODES,
+            combine_cord_gradients,
+            compute_code_distillation_loss,
+            compute_cord_loss,
+        )
 
         use_cord = self.config.get("use_cord_loss", False)
         recipe = self.config.get("cord_recipe", "skillsd")
+        projection_mode = self.config.get("cord_projection_mode", "cord")
+        code_eps = float(self.config.get("code_eps", 1e-8))
         if use_cord and recipe not in CORD_RECIPES:
             raise ValueError(f"Unknown CORD recipe: {recipe}")
+        if use_cord and projection_mode not in VALID_PROJECTION_MODES:
+            raise ValueError(f"Unknown cord_projection_mode: {projection_mode}")
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages"]
         if multi_turn:
@@ -387,8 +482,11 @@ class DataParallelPPOActor(BasePPOActor):
                 cord_parameters = None
                 cord_main_grads = None
                 cord_aux_grads = None
+                probe_micro_batch = None
+                probe_response_mask = None
+                pre_probe_entropy = None
 
-                for data in micro_batches:
+                for mb_idx, data in enumerate(micro_batches):
                     # Support all hardwares
                     if isinstance(data, DataProto):
                         data = {**data.batch.to(get_torch_device().current_device()), **data.non_tensor_batch}
@@ -413,10 +511,32 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_agg_mode = self.config.loss_agg_mode
 
                     # all return: (bsz, response_length)
-                    calculate_entropy = False
-                    if entropy_coeff != 0:
-                        calculate_entropy = True
-                    entropy, log_prob = self._forward_micro_batch(micro_batch=data, temperature=temperature, calculate_entropy=calculate_entropy)
+                    use_code_proj = use_cord and projection_mode == "code"
+                    calculate_entropy = (entropy_coeff != 0) or use_code_proj
+                    code_stats = None
+                    if use_code_proj:
+                        entropy, log_prob, code_stats = self._forward_micro_batch(
+                            micro_batch=data,
+                            temperature=temperature,
+                            calculate_entropy=True,
+                            calculate_code_stats=True,
+                        )
+                    else:
+                        entropy, log_prob = self._forward_micro_batch(
+                            micro_batch=data,
+                            temperature=temperature,
+                            calculate_entropy=calculate_entropy,
+                        )
+
+                    if epoch == 0 and batch_idx == 0 and mb_idx == 0:
+                        probe_micro_batch = data
+                        probe_response_mask = response_mask
+                        if entropy is not None:
+                            pre_probe_entropy = agg_loss(
+                                loss_mat=entropy.detach(),
+                                loss_mask=response_mask,
+                                loss_agg_mode=loss_agg_mode,
+                            ).item()
                     
                     loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     if loss_mode == "vanilla":
@@ -462,7 +582,7 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss_scale = 1.0 / self.gradient_accumulation
 
-                    if use_cord:
+                    if use_cord and projection_mode == "cord":
                         if cord_parameters is None:
                             cord_parameters = [p for p in self.actor_module.parameters() if p.requires_grad]
 
@@ -492,7 +612,48 @@ class DataParallelPPOActor(BasePPOActor):
                             cord_aux_grads, self._clone_param_grads(cord_parameters)
                         )
                         self.actor_optimizer.zero_grad()
-                        metrics["actor/cord_distillation_loss"] = distillation_loss.detach().item()
+                        append_to_dict(metrics, {"actor/cord_distillation_loss": distillation_loss.detach().item()})
+                    elif use_cord and projection_mode == "none":
+                        distillation_loss = compute_cord_loss(
+                            student_log_probs=log_prob,
+                            teacher_log_probs=data["teacher_log_probs"],
+                            old_log_probs=old_log_prob,
+                            response_mask=response_mask,
+                            recipe=recipe,
+                            loss_agg_mode=loss_agg_mode,
+                        )
+                        coefficient = CORD_RECIPES[recipe]["coefficient"]
+                        ((policy_loss + distillation_loss * coefficient) * loss_scale).backward()
+                        append_to_dict(
+                            metrics,
+                            {
+                                "actor/cord_distillation_loss": distillation_loss.detach().item(),
+                                "actor/cord_projection_applied": 0.0,
+                            },
+                        )
+                    elif use_cord and projection_mode == "code":
+                        code_surrogate_loss, raw_distill_val, code_metrics = compute_code_distillation_loss(
+                            student_log_probs=log_prob,
+                            entropy=entropy,
+                            teacher_log_probs=data["teacher_log_probs"],
+                            old_log_probs=old_log_prob,
+                            response_mask=response_mask,
+                            dot_q_h=code_stats["dot_q_h"],
+                            h_norm2=code_stats["h_norm2"],
+                            q_norm2=code_stats["q_norm2"],
+                            recipe=recipe,
+                            loss_agg_mode=loss_agg_mode,
+                            eps=code_eps,
+                        )
+                        coefficient = CORD_RECIPES[recipe]["coefficient"]
+                        ((policy_loss + code_surrogate_loss * coefficient) * loss_scale).backward()
+                        append_to_dict(
+                            metrics,
+                            {
+                                "actor/cord_distillation_loss": raw_distill_val,
+                                **code_metrics,
+                            },
+                        )
                     else:
                         (policy_loss * loss_scale).backward()
 
@@ -511,8 +672,36 @@ class DataParallelPPOActor(BasePPOActor):
                     append_to_dict(metrics, projection_metrics)
                     del cord_main_grads, cord_aux_grads
 
+                if probe_micro_batch is not None and pre_probe_entropy is None:
+                    with torch.no_grad():
+                        pre_ent, _ = self._forward_micro_batch(
+                            micro_batch=probe_micro_batch,
+                            temperature=temperature,
+                            calculate_entropy=True,
+                        )
+                        pre_probe_entropy = agg_loss(
+                            loss_mat=pre_ent,
+                            loss_mask=probe_response_mask,
+                            loss_agg_mode=self.config.loss_agg_mode,
+                        ).item()
+
                 grad_norm = self._optimizer_step()
-                data = {"actor/grad_norm": grad_norm.detach().item()}
-                append_to_dict(metrics, data)
+                step_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                if probe_micro_batch is not None and pre_probe_entropy is not None:
+                    with torch.no_grad():
+                        post_ent, _ = self._forward_micro_batch(
+                            micro_batch=probe_micro_batch,
+                            temperature=temperature,
+                            calculate_entropy=True,
+                        )
+                        post_probe_entropy = agg_loss(
+                            loss_mat=post_ent,
+                            loss_mask=probe_response_mask,
+                            loss_agg_mode=self.config.loss_agg_mode,
+                        ).item()
+                    step_metrics["actor/probe_pre_entropy"] = pre_probe_entropy
+                    step_metrics["actor/probe_post_entropy"] = post_probe_entropy
+                    step_metrics["actor/actual_entropy_drift"] = post_probe_entropy - pre_probe_entropy
+                append_to_dict(metrics, step_metrics)
         self.actor_optimizer.zero_grad()
         return metrics

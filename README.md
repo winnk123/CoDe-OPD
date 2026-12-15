@@ -1,120 +1,47 @@
-# CORD
+# CoDe-OPD (Stage A): Confidence-Decoupled On-Policy Self-Distillation
 
-**Learning from rewards and skills with conflict-aware updates.**
+Clean, apples-to-apples Stage A codebase built on top of [`LvAoAo/CORD-release`](https://github.com/LvAoAo/CORD-release) (`verl` + `vLLM` + `ALFWorld`) to compare three fixed-skill online self-distillation arms under identical `Skill-SD` ($k_3$, $\lambda = 0.001$) supervision:
 
-CORD handles gradient conflicts between two training objectives. This repository provides **Skill-SD + CORD** for multi-turn agents on **ALFWorld** and **WebShop**, using Qwen2.5-3B-Instruct and bundled skill banks.
+| Arm (`--method`) | Base Distillation | Projection | Key Logged Metrics |
+|---|---|---|---|
+| `skillsd_base` | `Skill-SD` ($k_3$, $\lambda=0.001$) | None (`none`) | `actor/cord_distillation_loss`, `actor/actual_entropy_drift` |
+| `skillsd_cord` | `Skill-SD` ($k_3$, $\lambda=0.001$) | Mini-batch parameter-level CORD (`cord`) | `actor/cord_cosine`, `actor/cord_projection_applied`, `actor/actual_entropy_drift` |
+| `skillsd_code` | `Skill-SD` ($k_3$, $\lambda=0.001$) | Per-token one-sided logit-level CoDe (`code`) | `actor/code_proj_tok_ratio`, `actor/code_removed_energy_ratio`, `actor/code_post_crush_energy_ratio`, `actor/actual_entropy_drift` |
 
-In this recipe, the reinforcement-learning update is protected: when the two gradients conflict, CORD projects the distillation gradient before combining them. Gradients are accumulated over the full PPO mini-batch before projection. The experiment settings are fixed, so the same commands cover training and independent checkpoint evaluation.
+## Method (`CoDe` on Sampled-Token `Skill-SD`)
 
-## Installation
+For each response token $t$ with student logits $z_t$, probability distribution $q_t = \operatorname{softmax}(z_t)$, sampled token $y_t$, and entropy gradient $h_t = \nabla_{z_t} H(q_t) = -q_t(\log q_t + H(q_t))$:
 
-The reference setup is **Linux, Python 3.12, CUDA 12.8, and 8 × NVIDIA A100 40 GB**. FlashAttention also requires a CUDA toolkit with `nvcc` and a C++ compiler. Run the commands below from the repository root.
+1. Raw sampled-token logit update direction: $d_t = c_t (e_{y_t} - q_t)$ where $c_t = -\partial \psi_t / \partial \log q_t(y_t)$.
+2. One-sided non-entropy-crushing projection:
+   $$\tilde{d}_t = d_t - \gamma_t h_t, \qquad \gamma_t = \frac{\min(0, d_t^\top h_t)}{\|h_t\|^2 + \varepsilon} \le 0.$$
+3. Exact memory-free scalar surrogate (implemented in `verl/trainer/ppo/cord_utils.py`):
+   $$\tilde{\psi}_t = -\operatorname{sg}(c_t)\,\log q_t(y_t) + \operatorname{sg}(\gamma_t)\,H(q_t),$$
+   which produces exact logit gradient $-\tilde{d}_t$ without retaining any full-vocabulary tensor in the autograd graph, and runs in a single forward pass per micro-batch.
 
+## Quick Verification
+
+### 1. Autograd Exactness Unit Test
 ```bash
-git clone https://github.com/LvAoAo/CORD-release.git
-cd CORD-release
-
-conda create -n cord python=3.12 -y
-conda activate cord
-pip install -r requirements.txt
-pip install flash-attn==2.8.3 --no-build-isolation
-pip install -e . --no-deps
-pip check
+PYTHONPATH=. python tests/test_code_projection.py
 ```
 
-The default training launcher requires **96 GiB of free disk space** at startup, including a 64 GiB reserve. Model downloads, caches, logs, and checkpoints are stored locally. A separate logging-service account is not required.
-
-## Prepare the environments
-
-Choose either task, or prepare both. The skill banks and evaluation manifests are already included; benchmark assets are downloaded separately.
-
-### ALFWorld
-
+### 2. 4× RTX 4090 End-to-End ALFWorld Smoke Test (All 3 Arms)
 ```bash
-export ALFWORLD_DATA="$PWD/data/alfworld"
-bash scripts/setup_alfworld.sh
+export ALFWORLD_DATA=/path/to/alfworld
+MODEL=/path/to/Qwen2.5-3B-Instruct bash scripts/smoke_test_4090.sh
 ```
 
-The setup downloads the game assets and checks that the games in the fixed evaluation manifest are available. To reuse an existing installation, set `ALFWORLD_DATA` to its asset directory.
-
-### WebShop
-
-Install Java 11 and the WebShop dependencies in the same environment:
-
+### 3. Stage A Full 150-Step Training (CORD Table 8 Hyperparameters)
 ```bash
-conda install -c conda-forge openjdk=11 -y
-export JAVA_HOME="$CONDA_PREFIX/lib/jvm"
-pip install -r requirements-webshop.txt
-pip install --no-deps https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
-
-bash scripts/setup_webshop.sh
-export WEBSHOP_DATA="$PWD/data/webshop"
-export WEBSHOP_INDEX="$PWD/data/webshop/indexes"
+export ALFWORLD_DATA=/path/to/alfworld
+bash scripts/run_stage_a.sh skillsd_base
+bash scripts/run_stage_a.sh skillsd_cord
+bash scripts/run_stage_a.sh skillsd_code
 ```
 
-This downloads the fixed **1,000-product catalog** and builds its Lucene index. To reuse existing assets, point `WEBSHOP_DATA` at the directory containing `items_shuffle_1000.json`, `items_ins_v2_1000.json`, and `items_human_ins.json`, and `WEBSHOP_INDEX` at the matching index. Keep these environment variables set when training or evaluating.
+Each production run saves checkpoints at Step 60, Step 120, and Step 150 (`--save-freq 60`) for trajectory-level learnability & likelihood-suppression diagnostics.
 
-## Train
+## Attribution
 
-Run Skill-SD + CORD on the task you prepared:
-
-```bash
-# ALFWorld
-bash scripts/train.sh --task alfworld --method skillsd
-
-# WebShop
-bash scripts/train.sh --task webshop --method skillsd
-```
-
-Both recipes use **150 training steps**, learning rate **1e-6**, and distillation coefficient **0.001** with the importance-weighted k3 loss. CORD applies projection only when the gradients conflict. Training uses seed 0 and the included task-specific skills; validation runs every five steps on a fixed 128-assignment manifest.
-
-Outputs go to `outputs/alfworld-skillsd/` or `outputs/webshop-skillsd/`. The final checkpoint is saved under `checkpoints/global_step_150/`. For another run, choose a new directory with `--output-dir`; existing checkpoints are never overwritten.
-
-Use `--model /path/to/model` to load a local copy of Qwen2.5-3B-Instruct. GPU count, tensor parallelism, and micro-batch sizes can be adjusted through `--gpus`, `--tensor-parallel`, `--micro-batch-size`, and `--logprob-micro-batch-size`; see `bash scripts/train.sh --help`. The reference configuration uses eight GPUs and tensor parallelism of two.
-
-## Evaluate
-
-After training, reload the final checkpoint in a separate evaluation run:
-
-```bash
-# ALFWorld
-bash scripts/evaluate.sh --task alfworld --method skillsd
-
-# WebShop
-bash scripts/evaluate.sh --task webshop --method skillsd
-```
-
-If training used a custom `--output-dir` or `--model`, pass the same values here. Use `--checkpoint /path/to/global_step_150` to select a different checkpoint. **Evaluation must use the same GPU count as training**, because model weights are saved as FSDP shards. Checkpoints support evaluation; optimizer state is not saved for exact training continuation.
-
-Final evaluation uses four sampled passes at temperature 0.4:
-
-| Task | Fixed evaluation set |
-| --- | --- |
-| ALFWorld | 128 assignments covering 91 distinct games |
-| WebShop | 500 goals from the bundled test manifest |
-
-Each evaluation writes `per_pass.json` and `summary.json`. The summary reports the mean and population standard deviation across the four passes, rather than across independently trained seeds.
-
-```text
-outputs/alfworld-skillsd/
-├── checkpoints/global_step_150/actor/
-└── runs/
-    ├── train-<run-id>/run.log
-    └── evaluate-<run-id>/evaluation/
-        ├── per_pass.json
-        └── summary.json
-```
-
-## Code layout
-
-| Path | Contents |
-| --- | --- |
-| `cord/` | Task settings, data setup, and launch commands |
-| `verl/trainer/ppo/cord_utils.py` | Distillation loss and CORD gradient combination |
-| `verl/workers/actor/dp_actor.py` | Gradient accumulation and actor updates |
-| `agent_system/` | Environment interfaces and multi-turn rollouts |
-| `skills/` · `manifests/` | Fixed skill banks and evaluation assignments |
-
-## License
-
-Apache-2.0. See [LICENSE](LICENSE) for the license and third-party attribution notices.
+Based on the official CORD release (`CORD: Conflict-Aware Optimization for Joint RL and Distillation in Agents`, `LvAoAo/CORD-release`) and `verl`.

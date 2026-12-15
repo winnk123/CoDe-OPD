@@ -54,11 +54,17 @@ class CORDTaskRunner:
 
         cord_cfg = config.algorithm.cord
         recipe = cord_cfg.recipe
+        projection_mode = cord_cfg.get("projection_mode", "cord")
+        code_eps = float(cord_cfg.get("code_eps", 1e-8))
         if recipe not in ("skillsd", "sdar"):
             raise ValueError("CORD recipe must be skillsd or sdar")
+        if projection_mode not in ("none", "cord", "code"):
+            raise ValueError("projection_mode must be none, cord, or code")
         with open_dict(config):
             config.actor_rollout_ref.actor.use_cord_loss = True
             config.actor_rollout_ref.actor.cord_recipe = recipe
+            config.actor_rollout_ref.actor.cord_projection_mode = projection_mode
+            config.actor_rollout_ref.actor.code_eps = code_eps
 
         local_path = copy_to_local(
             config.actor_rollout_ref.model.path,
@@ -159,7 +165,7 @@ class CORDTaskRunner:
         from verl.trainer.ppo.rlsd_utils import SkillProvider
 
         skill_provider = SkillProvider(skills_dir=cord_cfg.skills_dir, skill_all=False)
-        print(f"CORD recipe: {recipe}")
+        print(f"Distillation recipe: {recipe} | projection_mode: {projection_mode} | code_eps: {code_eps}")
 
         from verl.trainer.ppo.skillsd_ray_trainer import SkillSDRayTrainer
 
