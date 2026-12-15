@@ -57,11 +57,23 @@ PYTHONPATH=. python tests/test_code_projection.py
 
 ### 3. Stage A Full 150-Step Training (WebShop)
 
-**On 8× H200 (141GB NVLink)** (~1.5–2.5 h per arm):
+**On 8× H200 (141GB NVLink) — Recommended Turnkey Pipeline** (~4–5.5 h for `skillsd_cord` + `skillsd_code`, includes preflight unit test, 150-step training, 500-goal 4-pass eval, deliverables check, and lightweight `.tar.gz` bundle):
 ```bash
-TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 bash scripts/run_stage_a.sh skillsd_base
-TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 bash scripts/run_stage_a.sh skillsd_cord
-TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 bash scripts/run_stage_a.sh skillsd_code
+# Default: runs skillsd_cord + skillsd_code end-to-end
+bash scripts/run_stage_a_h200.sh
+
+# Or run all 3 arms (skillsd_base + skillsd_cord + skillsd_code, ~5.5-8 h):
+ARMS="skillsd_base skillsd_cord skillsd_code" bash scripts/run_stage_a_h200.sh
+
+# Mainland China server with local model:
+# HF_ENDPOINT=https://hf-mirror.com MODEL=/path/to/Qwen2.5-3B-Instruct bash scripts/run_stage_a_h200.sh
+```
+
+Or launch individual arms manually on 8× H200:
+```bash
+TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 GPU_MEM_UTIL=0.65 bash scripts/run_stage_a.sh skillsd_base
+TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 GPU_MEM_UTIL=0.65 bash scripts/run_stage_a.sh skillsd_cord
+TP=1 MICRO_BS=8 LOGPROB_MICRO_BS=16 GPU_MEM_UTIL=0.65 bash scripts/run_stage_a.sh skillsd_code
 ```
 
 **On 8× RTX A6000 (48GB PCIe)** (~3.5–5 h per arm):
