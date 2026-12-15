@@ -65,8 +65,10 @@ bash scripts/run_stage_a_h200.sh
 # Or run all 3 arms (skillsd_base + skillsd_cord + skillsd_code, ~5.5-8 h):
 ARMS="skillsd_base skillsd_cord skillsd_code" bash scripts/run_stage_a_h200.sh
 
-# Mainland China server with local model:
-# HF_ENDPOINT=https://hf-mirror.com MODEL=/path/to/Qwen2.5-3B-Instruct bash scripts/run_stage_a_h200.sh
+# Mainland China server with local model & automatic private ModelScope upload:
+# HF_ENDPOINT=https://hf-mirror.com MODEL=/path/to/Qwen2.5-3B-Instruct \
+#   MODELSCOPE_API_TOKEN="<your-token>" MODELSCOPE_REPO="<user>/CoDe-OPD-StageA-WebShop" \
+#   bash scripts/run_stage_a_h200.sh
 ```
 
 Or launch individual arms manually on 8× H200:

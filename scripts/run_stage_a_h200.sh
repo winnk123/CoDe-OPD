@@ -15,6 +15,9 @@
 #   OUT_ROOT=outputs/h200_stage_a_webshop
 #   SKIP_EVAL=0                          (set 1 to skip 500-goal final eval)
 #   AUTO_SETUP_WEBSHOP=1                 (auto-build WebShop index if missing)
+#   EXPORT_HF=1                          (merge Step 60 & 150 FSDP shards into ~6GB HF bf16 safetensors)
+#   MODELSCOPE_API_TOKEN=...             (if set, auto-upload bundle + HF checkpoints to private ModelScope repo)
+#   MODELSCOPE_REPO=user/CoDe-OPD-StageA-WebShop
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -33,6 +36,8 @@ export LOGGER="${LOGGER:-console}"
 export OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/outputs/h200_stage_a_${TASK}}"
 SKIP_EVAL="${SKIP_EVAL:-0}"
 AUTO_SETUP_WEBSHOP="${AUTO_SETUP_WEBSHOP:-1}"
+EXPORT_HF="${EXPORT_HF:-1}"
+MODELSCOPE_REPO="${MODELSCOPE_REPO:-}"
 
 # Keep Hopper NVLink enabled; disable CUDA cumem pool conflicts & enforce vLLM V0 for verl 0.3.1
 unset NCCL_IB_DISABLE NCCL_P2P_DISABLE
@@ -148,9 +153,44 @@ echo ">>> Packaging lightweight analysis bundle: ${BUNDLE}"
 )
 ls -lh "${BUNDLE}"
 
+# 6. Merge Step 60 & Step 150 FSDP shards into portable ~6GB HF bf16 safetensors
+HF_ROOT="${OUT_ROOT}/hf_checkpoints"
+if [[ "${EXPORT_HF}" == "1" ]]; then
+  echo ""
+  echo ">>> Exporting portable HF bf16 checkpoints to ${HF_ROOT}..."
+  mkdir -p "${HF_ROOT}"
+  for method in ${ARMS}; do
+    for step in 60 150; do
+      ACTOR_DIR="${OUT_ROOT}/${method}/checkpoints/global_step_${step}/actor"
+      if [[ -d "${ACTOR_DIR}" ]]; then
+        python scripts/export_hf_and_upload.py merge \
+          --actor-dir "${ACTOR_DIR}" \
+          --out-dir "${HF_ROOT}/${TASK}_${method}_step_${step}"
+      fi
+    done
+  done
+fi
+
+# 7. Optional automatic private upload to ModelScope when MODELSCOPE_API_TOKEN & MODELSCOPE_REPO are set
+if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
+  echo ""
+  echo ">>> Uploading summary bundle and HF checkpoints to ModelScope: ${MODELSCOPE_REPO} (private)..."
+  UPLOAD_ARGS=(--repo-id "${MODELSCOPE_REPO}" --bundle "${BUNDLE}")
+  if [[ -d "${HF_ROOT}" ]]; then
+    UPLOAD_ARGS+=(--hf-root "${HF_ROOT}")
+  fi
+  python scripts/export_hf_and_upload.py upload "${UPLOAD_ARGS[@]}"
+fi
+
 echo ""
 echo "============================================================"
 echo " ALL 8x H200 STAGE A RUNS COMPLETED & VERIFIED!"
 echo " Lightweight bundle: ${BUNDLE}"
-echo " Checkpoints kept  : ${OUT_ROOT}/*/checkpoints/global_step_{60,150}"
+echo " FSDP checkpoints  : ${OUT_ROOT}/*/checkpoints/global_step_{60,150}"
+if [[ "${EXPORT_HF}" == "1" ]]; then
+  echo " HF bf16 exports   : ${HF_ROOT}"
+fi
+if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
+  echo " ModelScope repo   : https://modelscope.cn/models/${MODELSCOPE_REPO}"
+fi
 echo "============================================================"
