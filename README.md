@@ -88,6 +88,29 @@ bash scripts/evaluate.sh --task webshop --method skillsd_code \
 
 ---
 
+## Deliverables & Acceptance Criteria
+
+Every completed arm (`outputs/stage_a_webshop_<method>/`) must deliver:
+
+1. **Per-step training metrics & logs** (`runs/train-*/`):
+   - `metrics.jsonl`: all `150` steps, finite values only (no `NaN`/`Inf`), including `val/success_rate` (every 5 steps), `actor/entropy_loss`, `actor/actual_entropy_drift`, `actor/cord_distillation_loss`, `actor/pg_loss`, `actor/kl_loss`, `actor/grad_norm`, `timing_s/step`, plus method-specific fields (`actor/cord_cosine` for `skillsd_cord`; `actor/code_proj_tok_ratio`, `actor/code_removed_energy_ratio`, `actor/code_post_crush_energy_ratio < 1e-4` for `skillsd_code`).
+   - `run.log`, `config.json`, `command.txt`, `provenance.json`, and **no** `storage-stop.json`.
+2. **Mandatory checkpoints** (`checkpoints/`):
+   - `checkpoints/global_step_60/actor/` (all `8` FSDP shards intact — for mid-training learnability & likelihood diagnostics)
+   - `checkpoints/global_step_150/actor/` (all `8` FSDP shards intact — final checkpoint)
+   - (`global_step_120` optional; keep if disk allows.)
+3. **Final 500-goal test evaluation** (`runs/evaluate-*/evaluation/`):
+   - `summary.json` (`num_passes: 4`, 500 held-out WebShop goals at `T=0.4`)
+   - `per_pass.json` (4 per-pass breakdowns for paired bootstrap significance tests)
+
+Run the built-in verifier after each arm finishes:
+```bash
+python scripts/verify_deliverables.py outputs/stage_a_webshop_skillsd_cord --method skillsd_cord --gpus 8 --steps 150
+python scripts/verify_deliverables.py outputs/stage_a_webshop_skillsd_code --method skillsd_code --gpus 8 --steps 150
+```
+
+---
+
 ## Attribution
 
 Built on top of [`LvAoAo/CORD-release`](https://github.com/LvAoAo/CORD-release) (*CORD: Conflict-Aware Optimization for Joint RL and Distillation in Agents*) and `verl`.
