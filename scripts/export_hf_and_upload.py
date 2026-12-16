@@ -133,6 +133,7 @@ def upload_to_modelscope(
             path_in_repo=bundle_path.name,
             repo_id=repo_id,
             repo_type="model",
+            token=token,
             commit_message=f"Upload {bundle_path.name}",
         )
 
@@ -144,6 +145,7 @@ def upload_to_modelscope(
                 folder_path=str(ckpt_dir),
                 path_in_repo=ckpt_dir.name,
                 repo_type="model",
+                token=token,
                 commit_message=f"Upload HF checkpoint {ckpt_dir.name}",
             )
     print(f"[modelscope] Upload complete: https://modelscope.cn/models/{repo_id}")

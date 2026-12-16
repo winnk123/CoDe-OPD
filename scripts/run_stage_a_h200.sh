@@ -40,13 +40,16 @@ EXPORT_HF="${EXPORT_HF:-1}"
 MODELSCOPE_REPO="${MODELSCOPE_REPO:-}"
 
 # Keep Hopper NVLink enabled; disable CUDA cumem pool conflicts.
-# Note: VLLM_USE_V1 is handled automatically by cord/launch.py based on installed vLLM version.
+# Note: VLLM_USE_V1 / VLLM_ATTENTION_BACKEND are auto-configured by cord/launch.py per installed vLLM version.
 unset NCCL_IB_DISABLE NCCL_P2P_DISABLE
 export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
-export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-FLASH_ATTN}"
 if [[ -z "${JAVA_HOME:-}" && -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/lib/jvm" ]]; then
   export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
+fi
+if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -z "${MODELSCOPE_REPO}" ]]; then
+  echo "ERROR: MODELSCOPE_API_TOKEN is set but MODELSCOPE_REPO is empty (e.g. export MODELSCOPE_REPO='user/CoDe-OPD-StageA-WebShop')." >&2
+  exit 1
 fi
 
 echo "============================================================"

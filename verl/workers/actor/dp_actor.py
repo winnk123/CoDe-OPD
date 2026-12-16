@@ -702,6 +702,8 @@ class DataParallelPPOActor(BasePPOActor):
                     step_metrics["actor/probe_pre_entropy"] = pre_probe_entropy
                     step_metrics["actor/probe_post_entropy"] = post_probe_entropy
                     step_metrics["actor/actual_entropy_drift"] = post_probe_entropy - pre_probe_entropy
+                probe_micro_batch = None
+                probe_response_mask = None
                 append_to_dict(metrics, step_metrics)
         self.actor_optimizer.zero_grad()
         return metrics

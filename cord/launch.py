@@ -249,16 +249,17 @@ def runtime_env(output, run_dir=None):
     env["RAY_USAGE_STATS_ENABLED"] = "0"
     env["HF_HUB_DISABLE_TELEMETRY"] = "1"
     env["VLLM_DO_NOT_TRACK"] = "1"
-    # Legacy vLLM 0.8.x/0.9.x requires V0 engine inside verl 0.3.1; vLLM >=0.10.0 removed V0.
+    # Legacy vLLM 0.8.x/0.9.x requires V0 + FLASH_ATTN inside verl 0.3.1;
+    # vLLM >= 0.10.0 (e.g. requirements.txt vllm==0.11.0) uses its native V1 backend.
     try:
         import importlib.metadata
 
         vllm_ver = tuple(int(x) for x in importlib.metadata.version("vllm").split(".")[:2])
         if vllm_ver < (0, 10):
             env.setdefault("VLLM_USE_V1", "0")
+            env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
     except Exception:
         pass
-    env.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
     env["TOKENIZERS_PARALLELISM"] = "false"
     if run_dir is not None:
         env["CODE_OPD_METRICS_JSONL"] = str(run_dir / "metrics.jsonl")
