@@ -39,12 +39,15 @@ AUTO_SETUP_WEBSHOP="${AUTO_SETUP_WEBSHOP:-1}"
 EXPORT_HF="${EXPORT_HF:-1}"
 MODELSCOPE_REPO="${MODELSCOPE_REPO:-}"
 
-# Keep Hopper NVLink enabled; disable CUDA cumem pool conflicts & enforce vLLM V0 for verl 0.3.1
+# Keep Hopper NVLink enabled; disable CUDA cumem pool conflicts.
+# Note: VLLM_USE_V1 is handled automatically by cord/launch.py based on installed vLLM version.
 unset NCCL_IB_DISABLE NCCL_P2P_DISABLE
 export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
-export VLLM_USE_V1="${VLLM_USE_V1:-0}"
 export VLLM_ATTENTION_BACKEND="${VLLM_ATTENTION_BACKEND:-FLASH_ATTN}"
+if [[ -z "${JAVA_HOME:-}" && -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/lib/jvm" ]]; then
+  export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
+fi
 
 echo "============================================================"
 echo " CoDe-OPD Stage A — 8x H200 (141GB NVLink) Pipeline"
@@ -58,19 +61,54 @@ echo "GPU_MEM_UTIL     : ${GPU_MEM_UTIL}"
 echo "OUT_ROOT         : ${OUT_ROOT}"
 echo "============================================================"
 
-# 1. GPU preflight
+# 1. GPU, disk, and runtime dependency preflight
 echo ""
-echo "[Preflight 1/3] Checking GPUs..."
+echo "[Preflight 1/4] Checking GPUs, disk space (>=180 GiB free), and runtime packages..."
 nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv,noheader
 GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
 if [[ "${GPU_COUNT}" -lt "${GPUS}" ]]; then
   echo "ERROR: Requested GPUS=${GPUS}, but only ${GPU_COUNT} GPUs visible." >&2
   exit 1
 fi
+mkdir -p "${OUT_ROOT}"
+FREE_GIB="$(df -BG --output=avail "${OUT_ROOT}" | tail -n 1 | tr -dc '0-9')"
+echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB"
+if [[ "${FREE_GIB}" -lt 180 ]]; then
+  echo "ERROR: Need >=180 GiB free disk on ${OUT_ROOT} (64 GiB reserve + checkpoints + HF exports), found ${FREE_GIB} GiB. Point OUT_ROOT to a larger disk." >&2
+  exit 1
+fi
+python - << 'PYEOF'
+import importlib, os, shutil, sys
+req = ["torch", "vllm", "transformers", "flash_attn", "ray"]
+if os.environ.get("TASK", "webshop") == "webshop":
+    req += ["pyserini", "spacy"]
+if os.environ.get("MODELSCOPE_API_TOKEN", "").strip():
+    req += ["modelscope"]
+missing = []
+for mod in req:
+    try:
+        importlib.import_module(mod)
+    except Exception as exc:
+        missing.append(f"{mod} ({exc})")
+if os.environ.get("TASK", "webshop") == "webshop":
+    try:
+        import spacy
+        spacy.load("en_core_web_sm")
+    except Exception as exc:
+        missing.append(f"en_core_web_sm ({exc})")
+    if not shutil.which("java"):
+        missing.append("java (not found on PATH)")
+if missing:
+    print("ERROR: Missing runtime dependencies — run 'bash scripts/setup_env_h200.sh' first:", file=sys.stderr)
+    for item in missing:
+        print(f"  - {item}", file=sys.stderr)
+    sys.exit(1)
+print("All required Python/Java dependencies verified.")
+PYEOF
 
 # 2. Benchmark asset preflight
 echo ""
-echo "[Preflight 2/3] Checking ${TASK} assets..."
+echo "[Preflight 2/4] Checking ${TASK} assets..."
 if [[ "${TASK}" == "webshop" ]]; then
   export WEBSHOP_DATA="${WEBSHOP_DATA:-${REPO_ROOT}/data/webshop}"
   export WEBSHOP_INDEX="${WEBSHOP_INDEX:-${WEBSHOP_DATA}/indexes}"
@@ -95,10 +133,11 @@ fi
 
 # 3. CoDe autograd exactness unit test on H200 PyTorch/CUDA stack
 echo ""
-echo "[Preflight 3/3] Running CoDe autograd exactness unit test..."
+echo "[Preflight 3/4] Running CoDe autograd exactness unit test..."
 PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" python tests/test_code_projection.py
 
-mkdir -p "${OUT_ROOT}"
+echo ""
+echo "[Preflight 4/4] All preflight checks passed. Starting Stage A training..."
 
 # 4. Run each arm: 150-step train -> 500-goal 4-pass eval -> deliverables verification
 for method in ${ARMS}; do
