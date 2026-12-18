@@ -192,12 +192,13 @@ class DataParallelPPOActor(BasePPOActor):
                         if calculate_code_stats:
                             from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
 
-                            r_dot_q_h, r_h_norm2, r_q_norm2 = compute_code_vocab_stats(resp_logits)
+                            r_dot_q_h, r_h_norm2, r_q_norm2, r_exact_ent = compute_code_vocab_stats(resp_logits)
                             code_stats = {}
                             for stat_key, stat_vals in (
                                 ("dot_q_h", r_dot_q_h),
                                 ("h_norm2", r_h_norm2),
                                 ("q_norm2", r_q_norm2),
+                                ("exact_entropy", r_exact_ent),
                             ):
                                 buf = torch.zeros(
                                     (batch_size, response_length),
@@ -212,7 +213,7 @@ class DataParallelPPOActor(BasePPOActor):
                         if calculate_code_stats:
                             from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
 
-                            dot_q_h_rmpad, h_norm2_rmpad, q_norm2_rmpad = compute_code_vocab_stats(logits_rmpad)
+                            dot_q_h_rmpad, h_norm2_rmpad, q_norm2_rmpad, exact_ent_rmpad = compute_code_vocab_stats(logits_rmpad)
 
                 # gather log_prob if sp > 1
                 if self.use_ulysses_sp:
@@ -240,6 +241,9 @@ class DataParallelPPOActor(BasePPOActor):
                         q_norm2_rmpad = gather_outpus_and_unpad(
                             q_norm2_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
                         )
+                        exact_ent_rmpad = gather_outpus_and_unpad(
+                            exact_ent_rmpad, gather_dim=0, unpad_dim=0, padding_size=pad_size
+                        )
                 # pad back to (bsz, seqlen)
                 if calculate_entropy and entropy is None:
                     full_entropy = pad_input(
@@ -255,6 +259,7 @@ class DataParallelPPOActor(BasePPOActor):
                         ("dot_q_h", dot_q_h_rmpad),
                         ("h_norm2", h_norm2_rmpad),
                         ("q_norm2", q_norm2_rmpad),
+                        ("exact_entropy", exact_ent_rmpad),
                     ):
                         full_stat = pad_input(
                             hidden_states=stat_rmpad.unsqueeze(-1),
@@ -304,11 +309,12 @@ class DataParallelPPOActor(BasePPOActor):
                         from verl.trainer.ppo.cord_utils import compute_code_vocab_stats
 
                         bsz_l, resp_l, vocab_l = logits.shape
-                        d_qh, h_n2, q_n2 = compute_code_vocab_stats(logits.reshape(-1, vocab_l))
+                        d_qh, h_n2, q_n2, ex_ent = compute_code_vocab_stats(logits.reshape(-1, vocab_l))
                         code_stats = {
                             "dot_q_h": d_qh.view(bsz_l, resp_l),
                             "h_norm2": h_n2.view(bsz_l, resp_l),
                             "q_norm2": q_n2.view(bsz_l, resp_l),
+                            "exact_entropy": ex_ent.view(bsz_l, resp_l),
                         }
 
             if calculate_code_stats:
@@ -439,6 +445,8 @@ class DataParallelPPOActor(BasePPOActor):
             raise ValueError(f"Unknown CORD recipe: {recipe}")
         if use_cord and projection_mode not in VALID_PROJECTION_MODES:
             raise ValueError(f"Unknown cord_projection_mode: {projection_mode}")
+        use_code_proj = use_cord and projection_mode in ("code", "code_causal")
+        use_causal_code = use_cord and projection_mode == "code_causal"
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages"]
         if multi_turn:
@@ -447,6 +455,8 @@ class DataParallelPPOActor(BasePPOActor):
             select_keys.append("ref_log_prob")
         if use_cord:
             select_keys.append("teacher_log_probs")
+        if use_causal_code and "causal_future_ent_adv" in data.batch.keys():
+            select_keys.append("causal_future_ent_adv")
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -511,7 +521,6 @@ class DataParallelPPOActor(BasePPOActor):
                     loss_agg_mode = self.config.loss_agg_mode
 
                     # all return: (bsz, response_length)
-                    use_code_proj = use_cord and projection_mode == "code"
                     calculate_entropy = (entropy_coeff != 0) or use_code_proj
                     code_stats = None
                     if use_code_proj:
@@ -631,7 +640,8 @@ class DataParallelPPOActor(BasePPOActor):
                                 "actor/cord_projection_applied": 0.0,
                             },
                         )
-                    elif use_cord and projection_mode == "code":
+                    elif use_cord and projection_mode in ("code", "code_causal"):
+                        causal_adv = data["causal_future_ent_adv"] if (use_causal_code and "causal_future_ent_adv" in data) else None
                         code_surrogate_loss, raw_distill_val, code_metrics = compute_code_distillation_loss(
                             student_log_probs=log_prob,
                             entropy=entropy,
@@ -641,9 +651,11 @@ class DataParallelPPOActor(BasePPOActor):
                             dot_q_h=code_stats["dot_q_h"],
                             h_norm2=code_stats["h_norm2"],
                             q_norm2=code_stats["q_norm2"],
+                            exact_entropy=code_stats.get("exact_entropy"),
                             recipe=recipe,
                             loss_agg_mode=loss_agg_mode,
                             eps=code_eps,
+                            causal_adv=causal_adv,
                         )
                         coefficient = CORD_RECIPES[recipe]["coefficient"]
                         ((policy_loss + code_surrogate_loss * coefficient) * loss_scale).backward()

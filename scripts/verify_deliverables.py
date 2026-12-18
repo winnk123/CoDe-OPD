@@ -45,15 +45,20 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
             ]
             if bad_nan:
                 errors.append(f"Non-finite metrics found (first 5): {bad_nan[:5]}")
-            if method == "skillsd_code" and train_rows:
+            if method in ("skillsd_code", "skillsd_code_local", "skillsd_code_causal", "ep_rsi") and train_rows:
                 max_post_crush = max(r.get("actor/code_post_crush_energy_ratio", 0.0) for r in train_rows)
                 if max_post_crush > 1e-4:
                     errors.append(f"CoDe post_crush_energy_ratio too high: {max_post_crush}")
                 if "actor/code_proj_tok_ratio" not in train_rows[-1]:
                     errors.append("Missing actor/code_proj_tok_ratio in metrics.jsonl")
+            if method in ("skillsd_code_causal", "ep_rsi") and train_rows:
+                if "actor/code_causal_flux_neg_frac" not in train_rows[-1]:
+                    errors.append("Missing actor/code_causal_flux_neg_frac in metrics.jsonl")
             if method == "skillsd_cord" and train_rows:
                 if "actor/cord_cosine" not in train_rows[-1]:
                     errors.append("Missing actor/cord_cosine in metrics.jsonl")
+            if train_rows and "rollout/group_unique_action_ratio" not in train_rows[-1]:
+                warnings.append("Missing closed-loop probe rollout/group_unique_action_ratio in metrics.jsonl")
             if train_rows and "actor/actual_entropy_drift" not in train_rows[-1]:
                 warnings.append("Missing actor/actual_entropy_drift in metrics.jsonl")
 
@@ -102,7 +107,21 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output_dir", type=Path)
-    p.add_argument("--method", choices=("skillsd_base", "skillsd_cord", "skillsd_code"), required=True)
+    p.add_argument(
+        "--method",
+        choices=(
+            "pure_grpo",
+            "skillsd_base",
+            "skillsd_cord",
+            "skillsd_code",
+            "skillsd_code_local",
+            "skillsd_code_causal",
+            "skillsd_ent_bonus",
+            "ep_rsi",
+            "rsi_naive",
+        ),
+        required=True,
+    )
     p.add_argument("--steps", type=int, default=150)
     p.add_argument("--gpus", type=int, default=8)
     args = p.parse_args()

@@ -56,12 +56,13 @@ class CORDTaskRunner:
         recipe = cord_cfg.recipe
         projection_mode = cord_cfg.get("projection_mode", "cord")
         code_eps = float(cord_cfg.get("code_eps", 1e-8))
-        if recipe not in ("skillsd", "sdar"):
-            raise ValueError("CORD recipe must be skillsd or sdar")
-        if projection_mode not in ("none", "cord", "code"):
-            raise ValueError("projection_mode must be none, cord, or code")
+        if recipe not in ("none", "skillsd", "sdar"):
+            raise ValueError("CORD recipe must be none, skillsd, or sdar")
+        if projection_mode not in ("none", "cord", "code", "code_causal"):
+            raise ValueError("projection_mode must be none, cord, code, or code_causal")
+        use_cord_loss = recipe != "none"
         with open_dict(config):
-            config.actor_rollout_ref.actor.use_cord_loss = True
+            config.actor_rollout_ref.actor.use_cord_loss = use_cord_loss
             config.actor_rollout_ref.actor.cord_recipe = recipe
             config.actor_rollout_ref.actor.cord_projection_mode = projection_mode
             config.actor_rollout_ref.actor.code_eps = code_eps
@@ -165,6 +166,28 @@ class CORDTaskRunner:
         from verl.trainer.ppo.rlsd_utils import SkillProvider
 
         skill_provider = SkillProvider(skills_dir=cord_cfg.skills_dir, skill_all=False)
+        rsi_evolver = None
+        rsi_snapshot_dir = None
+        rsi_cfg = config.algorithm.get("rsi", None)
+        if rsi_cfg is not None and rsi_cfg.get("enabled", False):
+            from verl.trainer.ppo.ep_rsi_evolver import EPRSIConfig, EPRSIEvolver
+
+            api_base = str(rsi_cfg.get("summarizer_api_base", "")).strip()
+            if not api_base:
+                raise ValueError(
+                    "EP-RSI is enabled but algorithm.rsi.summarizer_api_base is empty. "
+                    "Set RSI_SUMMARIZER_API_BASE (e.g. http://127.0.0.1:8000/v1) before launching."
+                )
+            ep_cfg = EPRSIConfig(
+                evolve_freq=int(rsi_cfg.get("evolve_freq", 30)),
+                naive_mode=bool(rsi_cfg.get("naive_mode", False)),
+                summarizer_api_base=api_base,
+                summarizer_model=str(rsi_cfg.get("summarizer_model", "Qwen/Qwen2.5-32B-Instruct")),
+            )
+            rsi_evolver = EPRSIEvolver(config=ep_cfg, seed=int(config.data.get("seed", 0)))
+            rsi_snapshot_dir = rsi_cfg.get("snapshot_dir", None)
+            print(f"EP-RSI enabled: evolve_freq={ep_cfg.evolve_freq} | naive_mode={ep_cfg.naive_mode} | summarizer={ep_cfg.summarizer_model}")
+
         print(f"Distillation recipe: {recipe} | projection_mode: {projection_mode} | code_eps: {code_eps}")
 
         from verl.trainer.ppo.skillsd_ray_trainer import SkillSDRayTrainer
@@ -187,6 +210,8 @@ class CORDTaskRunner:
             envs=envs,
             val_envs=val_envs,
             skill_provider=skill_provider,
+            rsi_evolver=rsi_evolver,
+            rsi_snapshot_dir=rsi_snapshot_dir,
         )
         trainer.init_workers()
         trainer.fit()

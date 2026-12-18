@@ -8,6 +8,11 @@ import torch
 from tqdm import tqdm
 
 from verl import DataProto
+from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
+from verl.trainer.ppo.cord_utils import (
+    compute_causal_group_future_entropy_adv,
+    compute_closed_loop_probes,
+)
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.ray_trainer import (
     _timer,
@@ -34,7 +39,164 @@ class SkillSDRayTrainer(RLSDRayTrainer):
 
     Keeps the original GRPO advantages unchanged and passes teacher_log_probs
     to the actor, where the SDL loss is computed inside update_policy().
+    Optionally runs the EP-RSI outer-loop skill evolver every `evolve_freq` steps.
     """
+
+    def __init__(self, *args, rsi_evolver=None, rsi_snapshot_dir=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rsi_evolver = rsi_evolver
+        self.rsi_snapshot_dir = rsi_snapshot_dir
+
+    def _infer_rsi_category(self, prompt_text: str, data_source=None) -> str:
+        if self.skill_provider is None:
+            return "general_skills"
+        text_lower = prompt_text.lower()
+        for task_type, keywords in self.skill_provider.task_keywords.items():
+            if keywords and any(kw in text_lower for kw in keywords):
+                return self.skill_provider.task_to_skill.get(task_type, task_type)
+        if data_source is not None:
+            ds = str(data_source).lower()
+            for task_type in self.skill_provider.task_to_skill:
+                if task_type in ds:
+                    return self.skill_provider.task_to_skill[task_type]
+        return "general_skills"
+
+    def _record_rsi_step(self, batch: DataProto) -> None:
+        if self.rsi_evolver is None:
+            return
+        input_ids = batch.batch["input_ids"].detach().cpu()
+        attention_mask = batch.batch["attention_mask"].detach().cpu()
+        responses = batch.batch["responses"].detach().cpu()
+        response_mask = batch.batch["response_mask"].detach().cpu()
+        old_log_probs = batch.batch["old_log_probs"].detach().cpu()
+        n_rows = input_ids.size(0)
+        resp_len = responses.size(1)
+        prompt_len = input_ids.size(1) - resp_len
+
+        uids = batch.non_tensor_batch.get("uid", np.arange(n_rows))
+        traj_uids = batch.non_tensor_batch.get("traj_uid", np.arange(n_rows))
+        turn_steps = batch.non_tensor_batch.get("turn_step", np.zeros(n_rows, dtype=np.int64))
+        ep_rewards = batch.non_tensor_batch.get("episode_rewards", np.zeros(n_rows, dtype=np.float32))
+        data_sources = batch.non_tensor_batch.get("data_source", [None] * n_rows)
+        gamefiles = batch.non_tensor_batch.get("gamefile", [None] * n_rows)
+
+        observations = []
+        actions = []
+        categories = []
+        successes = []
+        prompt_ids_list = []
+        attn_masks_list = []
+        response_ids_list = []
+        for i in range(n_rows):
+            p_ids = input_ids[i, :prompt_len]
+            p_mask = attention_mask[i, :prompt_len]
+            valid_p = p_ids[p_mask.bool()]
+            prompt_text = self.tokenizer.decode(valid_p, skip_special_tokens=True)
+            valid_r = responses[i][response_mask[i].bool()]
+            action_text = self.tokenizer.decode(valid_r, skip_special_tokens=True)
+
+            observations.append(prompt_text[-1200:])
+            actions.append(action_text)
+            categories.append(self._infer_rsi_category(prompt_text, data_sources[i]))
+            rew = float(ep_rewards[i])
+            successes.append(1.0 if rew >= 5.0 else 0.0)
+            prompt_ids_list.append(input_ids[i])
+            attn_masks_list.append(attention_mask[i])
+            response_ids_list.append(responses[i])
+
+        self.rsi_evolver.add_step_batch(
+            step=self.global_steps,
+            uids=uids,
+            traj_uids=traj_uids,
+            turn_steps=turn_steps,
+            categories=categories,
+            texts_or_actions=actions,
+            observations=observations,
+            successes=successes,
+            rewards=[float(r) for r in ep_rewards],
+            old_log_probs=[old_log_probs[i] for i in range(n_rows)],
+            response_masks=[response_mask[i] for i in range(n_rows)],
+            prompt_ids=prompt_ids_list,
+            attention_masks=attn_masks_list,
+            response_ids=response_ids_list,
+            data_sources=list(data_sources),
+            gamefiles=list(gamefiles),
+        )
+
+    def _score_rsi_candidate(
+        self,
+        category: str,
+        candidate_skill_text: str,
+        base_skill_text: str,
+        pos_trajs,
+        neg_trajs,
+    ) -> float:
+        from verl.trainer.ppo.ep_rsi_evolver import compute_exploration_weighted_contrastive_gain
+
+        input_ids_list, attn_list, resp_list, mask_list, old_lp_list, is_pos_list, ds_list, gf_list = [], [], [], [], [], [], [], []
+        for is_pos, traj in [(True, t) for t in pos_trajs] + [(False, t) for t in neg_trajs]:
+            if not traj.prompt_ids or not traj.attention_masks or not traj.response_ids:
+                continue
+            for p_ids, a_mask, r_ids, r_mask, o_lp in zip(
+                traj.prompt_ids, traj.attention_masks, traj.response_ids, traj.response_masks, traj.old_log_probs
+            ):
+                input_ids_list.append(p_ids)
+                attn_list.append(a_mask)
+                resp_list.append(r_ids)
+                mask_list.append(r_mask)
+                old_lp_list.append(o_lp)
+                is_pos_list.append(is_pos)
+                ds_list.append(traj.data_source)
+                gf_list.append(traj.gamefile)
+
+        if not input_ids_list:
+            return 0.0
+
+        non_tensors = {}
+        if any(x is not None for x in ds_list):
+            non_tensors["data_source"] = np.array(ds_list, dtype=object)
+        if any(x is not None for x in gf_list):
+            non_tensors["gamefile"] = np.array(gf_list, dtype=object)
+
+        eval_dp = DataProto.from_dict(
+            tensors={
+                "input_ids": torch.stack(input_ids_list, dim=0),
+                "attention_mask": torch.stack(attn_list, dim=0),
+                "responses": torch.stack(resp_list, dim=0),
+            },
+            non_tensors=non_tensors,
+        )
+        world_size = getattr(self.actor_rollout_wg, "world_size", self.resource_pool_manager.get_n_gpus())
+        padded_dp, pad_size = pad_dataproto_to_divisor(eval_dp, world_size)
+
+        skill_key = self.skill_provider.task_to_skill.get(category, category)
+        orig_text = self.skill_provider.skill_contents.get(skill_key, base_skill_text)
+        try:
+            self.skill_provider.skill_contents[skill_key] = base_skill_text
+            base_lp_padded = self._compute_teacher_log_probs(padded_dp)
+            self.skill_provider.skill_contents[skill_key] = candidate_skill_text
+            cand_lp_padded = self._compute_teacher_log_probs(padded_dp)
+        finally:
+            self.skill_provider.skill_contents[skill_key] = orig_text
+
+        base_lp = unpad_dataproto(DataProto.from_dict(tensors={"lp": base_lp_padded}), pad_size).batch["lp"].cpu()
+        cand_lp = unpad_dataproto(DataProto.from_dict(tensors={"lp": cand_lp_padded}), pad_size).batch["lp"].cpu()
+        masks = torch.stack(mask_list, dim=0).cpu()
+        old_lps = torch.stack(old_lp_list, dim=0).cpu()
+        pos_idx = [i for i, flag in enumerate(is_pos_list) if flag]
+        neg_idx = [i for i, flag in enumerate(is_pos_list) if not flag]
+
+        res = compute_exploration_weighted_contrastive_gain(
+            pos_cand_lp=cand_lp[pos_idx] if pos_idx else None,
+            pos_base_lp=base_lp[pos_idx] if pos_idx else None,
+            pos_old_lp=old_lps[pos_idx] if pos_idx else None,
+            pos_mask=masks[pos_idx] if pos_idx else None,
+            neg_cand_lp=cand_lp[neg_idx] if neg_idx else None,
+            neg_base_lp=base_lp[neg_idx] if neg_idx else None,
+            neg_mask=masks[neg_idx] if neg_idx else None,
+            beta=self.rsi_evolver.config.novelty_beta,
+        )
+        return float(res["delta_rsi"])
 
     def fit(self):
         """
@@ -126,13 +288,38 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                         entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
                         old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
                         metrics.update(old_log_prob_metrics)
+
+                        use_cord_loss = self.config.actor_rollout_ref.actor.get("use_cord_loss", True)
+                        projection_mode = self.config.actor_rollout_ref.actor.get("cord_projection_mode", "cord")
+                        if use_cord_loss and projection_mode == "code_causal":
+                            cord_cfg = self.config.algorithm.get("cord", {})
+                            n_rows = entropys.shape[0]
+                            uids = batch.non_tensor_batch.get("uid", np.arange(n_rows))
+                            traj_uids = batch.non_tensor_batch.get("traj_uid", np.arange(n_rows))
+                            turn_steps = batch.non_tensor_batch.get("turn_step", np.zeros(n_rows, dtype=np.int64))
+                            causal_adv, causal_metrics = compute_causal_group_future_entropy_adv(
+                                entropys=entropys,
+                                response_mask=response_masks,
+                                uids=uids,
+                                traj_uids=traj_uids,
+                                turn_steps=turn_steps,
+                                rho_tok=float(cord_cfg.get("code_causal_rho_tok", 0.99)),
+                                rho_turn=float(cord_cfg.get("code_causal_rho_turn", 0.9)),
+                                adv_scale=float(cord_cfg.get("code_causal_adv_scale", 0.5)),
+                                adv_clip=float(cord_cfg.get("code_causal_adv_clip", 2.0)),
+                                normalize=True,
+                            )
+                            batch.batch["causal_future_ent_adv"] = causal_adv
+                            metrics.update(causal_metrics)
+
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
 
-                    # Compute the skill-conditioned teacher signal.
-                    with _timer("teacher_forward", timing_raw):
-                        teacher_log_probs = self._compute_teacher_log_probs(batch)
-                        batch.batch["teacher_log_probs"] = teacher_log_probs
+                    # Compute the skill-conditioned teacher signal (skipped for pure_grpo).
+                    if self.config.actor_rollout_ref.actor.get("use_cord_loss", True):
+                        with _timer("teacher_forward", timing_raw):
+                            teacher_log_probs = self._compute_teacher_log_probs(batch)
+                            batch.batch["teacher_log_probs"] = teacher_log_probs
 
                     if self.use_reference_policy:
                         with _timer("ref", timing_raw):
@@ -183,6 +370,21 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                             pf_ppo_weight_pow=self.config.algorithm.pf_ppo.weight_pow,
                         )
 
+                        # Closed-loop rollout distribution & GRPO signal probes.
+                        n_rows = batch.batch["responses"].shape[0]
+                        closed_loop_metrics = compute_closed_loop_probes(
+                            responses=batch.batch["responses"],
+                            response_mask=batch.batch["response_mask"],
+                            old_log_probs=batch.batch["old_log_probs"],
+                            advantages=batch.batch["advantages"],
+                            uids=batch.non_tensor_batch.get("uid", np.arange(n_rows)),
+                            traj_uids=batch.non_tensor_batch.get("traj_uid", np.arange(n_rows)),
+                            turn_steps=batch.non_tensor_batch.get("turn_step", np.zeros(n_rows, dtype=np.int64)),
+                            episode_lengths=batch.non_tensor_batch.get("episode_lengths", None),
+                            episode_rewards=batch.non_tensor_batch.get("episode_rewards", None),
+                        )
+                        metrics.update(closed_loop_metrics)
+
                     if self.use_critic:
                         with _timer("update_critic", timing_raw):
                             critic_output = self.critic_wg.update_critic(batch)
@@ -195,6 +397,19 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+
+                    if self.rsi_evolver is not None:
+                        with _timer("rsi_evolve", timing_raw):
+                            self._record_rsi_step(batch)
+                            if self.rsi_evolver.should_evolve(self.global_steps):
+                                score_fn = None if self.rsi_evolver.config.naive_mode else self._score_rsi_candidate
+                                rsi_metrics = self.rsi_evolver.evolve(
+                                    global_step=self.global_steps,
+                                    skill_provider=self.skill_provider,
+                                    score_candidate_fn=score_fn,
+                                    snapshot_dir=self.rsi_snapshot_dir,
+                                )
+                                metrics.update(rsi_metrics)
 
                     test_start_step = self.config.trainer.get("test_start_step", 0)
                     if self.val_reward_fn is not None and self.config.trainer.test_freq > 0 and (is_last_step or (self.global_steps >= test_start_step and self.global_steps % self.config.trainer.test_freq == 0)):

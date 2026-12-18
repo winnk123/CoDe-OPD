@@ -26,9 +26,19 @@ def parser():
         "--projection",
         choices=PROJECTION_MODES,
         default=None,
-        help="Optional override for distillation projection mode (none, cord, code).",
+        help="Optional override for distillation projection mode (none, cord, code, code_causal).",
     )
     p.add_argument("--code-eps", type=float, default=1e-8, help="Numerical stability epsilon for CoDe projection.")
+    p.add_argument("--code-causal-rho-tok", type=float, default=0.99, help="Within-turn discount for Causal-Group CoDe.")
+    p.add_argument("--code-causal-rho-turn", type=float, default=0.9, help="Cross-turn discount for Causal-Group CoDe.")
+    p.add_argument("--code-causal-adv-scale", type=float, default=0.5, help="Scale factor for standardized causal entropy adv.")
+    p.add_argument("--code-causal-adv-clip", type=float, default=2.0, help="Clip bound for causal entropy adv.")
+    p.add_argument("--entropy-coeff", type=float, default=None, help="Optional static entropy bonus coefficient.")
+    p.add_argument("--seed", type=int, default=0, help="Random seed for data sampling and environment resets.")
+    p.add_argument("--rsi-evolve-freq", type=int, default=30, help="EP-RSI outer-loop skill evolution interval (steps).")
+    p.add_argument("--rsi-summarizer-api-base", default="", help="OpenAI-compatible local vLLM base URL for EP-RSI summarizer.")
+    p.add_argument("--rsi-summarizer-model", default="Qwen/Qwen2.5-32B-Instruct", help="Model name for EP-RSI summarizer.")
+    p.add_argument("--rsi-naive", action="store_true", help="Force naive RSI ablation mode (no novelty ranking / admission gate).")
     p.add_argument("--model", default=MODEL, help="Model identifier or local model directory.")
     p.add_argument("--gpus", type=int, default=8)
     p.add_argument("--tensor-parallel", type=int, default=2)
@@ -69,6 +79,9 @@ def plan(args, run_dir):
     spec = METHOD_SPECS[args.method]
     recipe = spec["recipe"]
     projection_mode = args.projection or spec["projection_mode"]
+    entropy_coeff = args.entropy_coeff if args.entropy_coeff is not None else spec.get("entropy_coeff", None)
+    rsi_enabled = bool(spec.get("rsi_enabled", False))
+    rsi_naive = bool(args.rsi_naive or spec.get("rsi_naive", False))
     training = args.mode == "train"
     steps = args.steps
     save_freq = args.save_freq if args.save_freq is not None else steps
@@ -97,7 +110,17 @@ def plan(args, run_dir):
         "+algorithm.cord.recipe": recipe,
         "+algorithm.cord.projection_mode": projection_mode,
         "+algorithm.cord.code_eps": args.code_eps,
+        "+algorithm.cord.code_causal_rho_tok": args.code_causal_rho_tok,
+        "+algorithm.cord.code_causal_rho_turn": args.code_causal_rho_turn,
+        "+algorithm.cord.code_causal_adv_scale": args.code_causal_adv_scale,
+        "+algorithm.cord.code_causal_adv_clip": args.code_causal_adv_clip,
         "+algorithm.cord.skills_dir": str(ROOT / "skills" / args.task),
+        "+algorithm.rsi.enabled": rsi_enabled,
+        "+algorithm.rsi.naive_mode": rsi_naive,
+        "+algorithm.rsi.evolve_freq": args.rsi_evolve_freq,
+        "+algorithm.rsi.summarizer_api_base": args.rsi_summarizer_api_base,
+        "+algorithm.rsi.summarizer_model": args.rsi_summarizer_model,
+        "+algorithm.rsi.snapshot_dir": str(run_dir / "rsi_skills"),
         "data.train_files": str(run_dir / "data/train.parquet"),
         "data.val_files": str(run_dir / "data/test.parquet"),
         "data.train_batch_size": train_size,
@@ -107,7 +130,7 @@ def plan(args, run_dir):
         "data.filter_overlong_prompts": True,
         "data.truncation": "error",
         "data.return_raw_chat": True,
-        "+data.seed": 0,
+        "+data.seed": args.seed,
         "actor_rollout_ref.model.path": args.model,
         "actor_rollout_ref.model.use_remove_padding": True,
         "actor_rollout_ref.model.enable_gradient_checkpointing": True,
@@ -137,7 +160,7 @@ def plan(args, run_dir):
         "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu": args.logprob_micro_batch_size,
         "actor_rollout_ref.ref.fsdp_config.param_offload": True,
         "env.env_name": cfg["env"],
-        "env.seed": 0,
+        "env.seed": args.seed,
         "env.max_steps": max_steps,
         "env.history_length": 2,
         "env.rollout.n": args.rollout_n,
@@ -163,6 +186,8 @@ def plan(args, run_dir):
         "hydra.run.dir": str(run_dir / "hydra"),
         "hydra.job.chdir": False,
     }
+    if entropy_coeff is not None:
+        values["actor_rollout_ref.actor.entropy_coeff"] = entropy_coeff
     if args.max_model_len is not None:
         values["actor_rollout_ref.rollout.max_model_len"] = args.max_model_len
         values["actor_rollout_ref.rollout.max_num_batched_tokens"] = args.max_model_len
