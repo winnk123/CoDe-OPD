@@ -168,49 +168,6 @@ Every completed arm (`outputs/h200_stage_a_tp2_webshop_s<SEED>/<method>/`) must 
 
 ---
 
-## Archiving A800 Search-QA Logs & Key Checkpoints to ModelScope
-
-Use `scripts/upload_a800_searchqa_modelscope.py` on the A800 server to compress `/mnt/tank/milkyway/rsipo_exp/logs/` (automatically excluding `.pt` / `.pth` FSDP & optimizer shards) and upload to the private ModelScope repository **`zcy12333/CoDe-OPD-StageA-SearchQA-A800`**.
-
-- **Target ModelScope Repo (private)**: `zcy12333/CoDe-OPD-StageA-SearchQA-A800`
-- **Included by `--mode recommended` (default, ~43 GiB total)**:
-  1. `logs_and_configs.tar.{zst|gz}` — all `.log`, configs, eval summaries, and scripts
-  2. `trajectories_jsonl.tar.{zst|gz}` — all `.jsonl` training/eval trajectories (compressed from ~18.8 GiB to ~3–4 GiB)
-  3. 7 key exported HF `.safetensors` checkpoints (~40 GiB): `pure_grpo` (Steps `60, 150, 180`), `early_stop_60` (Steps `60, 150`), `rsipo` (Step `150`), and `seed` (Step `150`)
-  4. `MANIFEST.json` & `README.md`
-- **Alternative modes**: `--mode minimal` (logs/trajectories + 4 core checkpoints: `pure_grpo` & `early_stop_60` at Steps `60, 150`, ~26 GiB) or `--mode logs_only` (compressed logs & trajectories only, ~3–4 GiB).
-
-```bash
-# 1. Fetch the upload script on the A800 server
-cd /mnt/tank/milkyway/rsipo_exp
-curl -fsSLO https://raw.githubusercontent.com/winnk123/CoDe-OPD/main/scripts/upload_a800_searchqa_modelscope.py
-# (or: git clone https://github.com/winnk123/CoDe-OPD.git && cd CoDe-OPD)
-
-# 2. Dry-run first to inspect the [KEEP] / [SKIP] checkpoint list and sizes (no packing or upload)
-python3 upload_a800_searchqa_modelscope.py \
-  --logs-dir /mnt/tank/milkyway/rsipo_exp/logs \
-  --mode recommended \
-  --dry-run
-
-# 3. Install modelscope if missing, set the token, and upload inside tmux
-pip install -U modelscope
-export MODELSCOPE_API_TOKEN="<paste-modelscope-token-here>"
-
-python3 upload_a800_searchqa_modelscope.py \
-  --logs-dir /mnt/tank/milkyway/rsipo_exp/logs \
-  --stage-dir /mnt/tank/milkyway/rsipo_exp/ms_upload_staging \
-  --repo-id zcy12333/CoDe-OPD-StageA-SearchQA-A800 \
-  --mode recommended \
-  --threads 16 \
-  --unset-proxy
-```
-
-- If any desired checkpoint directory is marked `[SKIP]` in `--dry-run`, force-include it with `--include-ckpt-dir <relative_path_under_logs>`.
-- If the network disconnects mid-upload, re-run the same command with `--skip-pack` to reuse existing archives in `--stage-dir` and resume cleanly.
-- Once verified at `https://modelscope.cn/models/zcy12333/CoDe-OPD-StageA-SearchQA-A800/files`, remove `/mnt/tank/milkyway/rsipo_exp/ms_upload_staging` to reclaim disk space.
-
----
-
 ## Attribution
 
 Built on top of [`LvAoAo/CORD-release`](https://github.com/LvAoAo/CORD-release) (*CORD: Conflict-Aware Optimization for Joint RL and Distillation in Agents*) and `verl`.
