@@ -81,7 +81,7 @@ class DataParallelPPOActor(BasePPOActor):
                 (entropy, log_probs) each of shape (bs, response_len)
             When calculate_code_stats is True:
                 (entropy, log_probs, code_stats) where code_stats holds detached
-                per-token fp32 tensors (dot_q_h, h_norm2, q_norm2) of shape (bs, response_len).
+                per-token fp64 tensors (dot_q_h, h_norm2, q_norm2, exact_entropy) of shape (bs, response_len).
         """
         response_length = micro_batch["responses"].size(-1)
         multi_modal_inputs = {}
@@ -431,21 +431,25 @@ class DataParallelPPOActor(BasePPOActor):
 
         from verl.trainer.ppo.cord_utils import (
             CORD_RECIPES,
+            DUAL_BRANCH_PROJECTION_MODES,
             VALID_PROJECTION_MODES,
             combine_cord_gradients,
             compute_code_distillation_loss,
             compute_cord_loss,
+            compute_dual_branch_diagnostics,
+            compute_dual_branch_surrogate_loss,
         )
 
         use_cord = self.config.get("use_cord_loss", False)
         recipe = self.config.get("cord_recipe", "skillsd")
         projection_mode = self.config.get("cord_projection_mode", "cord")
         code_eps = float(self.config.get("code_eps", 1e-8))
-        if use_cord and recipe not in CORD_RECIPES:
+        code_h_norm2_min = float(self.config.get("code_h_norm2_min", 1e-12))
+        if recipe not in CORD_RECIPES:
             raise ValueError(f"Unknown CORD recipe: {recipe}")
-        if use_cord and projection_mode not in VALID_PROJECTION_MODES:
+        if projection_mode not in VALID_PROJECTION_MODES:
             raise ValueError(f"Unknown cord_projection_mode: {projection_mode}")
-        use_code_proj = use_cord and projection_mode in ("code", "code_causal")
+        use_dual_branch = projection_mode in DUAL_BRANCH_PROJECTION_MODES or (use_cord and projection_mode == "code")
         use_causal_code = use_cord and projection_mode == "code_causal"
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages"]
@@ -495,6 +499,7 @@ class DataParallelPPOActor(BasePPOActor):
                 probe_micro_batch = None
                 probe_response_mask = None
                 pre_probe_entropy = None
+                pre_probe_logp = None
 
                 for mb_idx, data in enumerate(micro_batches):
                     # Support all hardwares
@@ -519,15 +524,25 @@ class DataParallelPPOActor(BasePPOActor):
                     clip_ratio_c = self.config.get("clip_ratio_c", 3.0)
                     entropy_coeff = self.config.entropy_coeff
                     loss_agg_mode = self.config.loss_agg_mode
+                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
 
                     # all return: (bsz, response_length)
-                    calculate_entropy = (entropy_coeff != 0) or use_code_proj
+                    needs_entropy_for_proj = (
+                        (use_dual_branch and projection_mode != "opsd_norm_match") or use_causal_code
+                    )
+                    log_branch_diag_on_none = (
+                        (projection_mode == "none")
+                        and (loss_mode == "vanilla")
+                        and (not self.use_fused_kernels)
+                    )
+                    calculate_code_stats = use_dual_branch or use_causal_code or log_branch_diag_on_none
+                    calculate_entropy = (entropy_coeff != 0) or needs_entropy_for_proj
                     code_stats = None
-                    if use_code_proj:
+                    if calculate_code_stats:
                         entropy, log_prob, code_stats = self._forward_micro_batch(
                             micro_batch=data,
                             temperature=temperature,
-                            calculate_entropy=True,
+                            calculate_entropy=calculate_entropy,
                             calculate_code_stats=True,
                         )
                     else:
@@ -540,14 +555,18 @@ class DataParallelPPOActor(BasePPOActor):
                     if epoch == 0 and batch_idx == 0 and mb_idx == 0:
                         probe_micro_batch = data
                         probe_response_mask = response_mask
+                        pre_probe_logp = agg_loss(
+                            loss_mat=log_prob.detach(),
+                            loss_mask=response_mask,
+                            loss_agg_mode=loss_agg_mode,
+                        ).item()
                         if entropy is not None:
                             pre_probe_entropy = agg_loss(
                                 loss_mat=entropy.detach(),
                                 loss_mask=response_mask,
                                 loss_agg_mode=loss_agg_mode,
                             ).item()
-                    
-                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+
                     if loss_mode == "vanilla":
                         policy_loss_fn = compute_policy_loss
                     elif loss_mode == "gspo":
@@ -555,26 +574,42 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         raise ValueError(f"Unsupported loss_mode: {loss_mode}")
 
-                    pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
-                        old_log_prob=old_log_prob,
-                        log_prob=log_prob,
-                        advantages=advantages,
-                        response_mask=response_mask,
-                        cliprange=clip_ratio,
-                        cliprange_low=clip_ratio_low,
-                        cliprange_high=clip_ratio_high,
-                        clip_ratio_c=clip_ratio_c,
-                        loss_agg_mode=loss_agg_mode,
-                    )
-
                     pg_loss_coef = self.config.get("pg_loss_coef", 1.0)
+                    if use_dual_branch:
+                        if loss_mode != "vanilla":
+                            raise NotImplementedError(
+                                f"Dual-branch projection ({projection_mode}) requires policy_loss.loss_mode='vanilla', got {loss_mode!r}"
+                            )
+                        with torch.no_grad():
+                            pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
+                                old_log_prob=old_log_prob,
+                                log_prob=log_prob,
+                                advantages=advantages,
+                                response_mask=response_mask,
+                                cliprange=clip_ratio,
+                                cliprange_low=clip_ratio_low,
+                                cliprange_high=clip_ratio_high,
+                                clip_ratio_c=clip_ratio_c,
+                                loss_agg_mode=loss_agg_mode,
+                            )
+                    else:
+                        pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower = policy_loss_fn(
+                            old_log_prob=old_log_prob,
+                            log_prob=log_prob,
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            cliprange=clip_ratio,
+                            cliprange_low=clip_ratio_low,
+                            cliprange_high=clip_ratio_high,
+                            clip_ratio_c=clip_ratio_c,
+                            loss_agg_mode=loss_agg_mode,
+                        )
+
+                    # Reference KL and static entropy bonus terms are always untouched.
+                    aux_reg_loss = None
                     if entropy_coeff != 0:
                         entropy_loss = agg_loss(loss_mat=entropy, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
-
-                        # compute policy loss
-                        policy_loss = pg_loss * pg_loss_coef - entropy_loss * entropy_coeff
-                    else:
-                        policy_loss = pg_loss * pg_loss_coef
+                        aux_reg_loss = -entropy_loss * entropy_coeff
 
                     if self.config.use_kl_loss:
                         ref_log_prob = data["ref_log_prob"]
@@ -582,7 +617,8 @@ class DataParallelPPOActor(BasePPOActor):
                         kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=self.config.kl_loss_type)
                         kl_loss = agg_loss(loss_mat=kld, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
-                        policy_loss = policy_loss + kl_loss * self.config.kl_loss_coef
+                        kl_term = kl_loss * self.config.kl_loss_coef
+                        aux_reg_loss = kl_term if aux_reg_loss is None else (aux_reg_loss + kl_term)
                         metrics["actor/kl_loss"] = kl_loss.detach().item()
                         metrics["actor/kl_coef"] = self.config.kl_loss_coef
 
@@ -591,7 +627,39 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss_scale = 1.0 / self.gradient_accumulation
 
-                    if use_cord and projection_mode == "cord":
+                    if use_dual_branch:
+                        teacher_lp = data["teacher_log_probs"] if use_cord else None
+                        effective_recipe = recipe if use_cord else "none"
+                        surrogate_loss, raw_distill_val, branch_metrics = compute_dual_branch_surrogate_loss(
+                            student_log_probs=log_prob,
+                            entropy=entropy,
+                            old_log_probs=old_log_prob,
+                            advantages=advantages,
+                            response_mask=response_mask,
+                            dot_q_h=code_stats["dot_q_h"],
+                            h_norm2=code_stats["h_norm2"],
+                            q_norm2=code_stats["q_norm2"],
+                            exact_entropy=code_stats.get("exact_entropy"),
+                            projection_mode=projection_mode,
+                            recipe=effective_recipe,
+                            teacher_log_probs=teacher_lp,
+                            cliprange=clip_ratio,
+                            cliprange_low=clip_ratio_low,
+                            cliprange_high=clip_ratio_high,
+                            clip_ratio_c=clip_ratio_c,
+                            pg_loss_coef=pg_loss_coef,
+                            loss_agg_mode=loss_agg_mode,
+                            eps=code_eps,
+                            h_norm2_min=code_h_norm2_min,
+                        )
+                        total_loss = surrogate_loss if aux_reg_loss is None else (surrogate_loss + aux_reg_loss)
+                        (total_loss * loss_scale).backward()
+                        log_payload = dict(branch_metrics)
+                        if use_cord:
+                            log_payload["actor/cord_distillation_loss"] = raw_distill_val
+                        append_to_dict(metrics, log_payload)
+                    elif use_cord and projection_mode == "cord":
+                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
                         if cord_parameters is None:
                             cord_parameters = [p for p in self.actor_module.parameters() if p.requires_grad]
 
@@ -623,6 +691,7 @@ class DataParallelPPOActor(BasePPOActor):
                         self.actor_optimizer.zero_grad()
                         append_to_dict(metrics, {"actor/cord_distillation_loss": distillation_loss.detach().item()})
                     elif use_cord and projection_mode == "none":
+                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
                         distillation_loss = compute_cord_loss(
                             student_log_probs=log_prob,
                             teacher_log_probs=data["teacher_log_probs"],
@@ -633,14 +702,36 @@ class DataParallelPPOActor(BasePPOActor):
                         )
                         coefficient = CORD_RECIPES[recipe]["coefficient"]
                         ((policy_loss + distillation_loss * coefficient) * loss_scale).backward()
-                        append_to_dict(
-                            metrics,
-                            {
-                                "actor/cord_distillation_loss": distillation_loss.detach().item(),
-                                "actor/cord_projection_applied": 0.0,
-                            },
-                        )
-                    elif use_cord and projection_mode in ("code", "code_causal"):
+                        log_payload = {
+                            "actor/cord_distillation_loss": distillation_loss.detach().item(),
+                            "actor/cord_projection_applied": 0.0,
+                        }
+                        if code_stats is not None:
+                            branch_metrics = compute_dual_branch_diagnostics(
+                                student_log_probs=log_prob,
+                                old_log_probs=old_log_prob,
+                                advantages=advantages,
+                                response_mask=response_mask,
+                                dot_q_h=code_stats["dot_q_h"],
+                                h_norm2=code_stats["h_norm2"],
+                                q_norm2=code_stats["q_norm2"],
+                                exact_entropy=code_stats.get("exact_entropy"),
+                                entropy=entropy,
+                                recipe=recipe,
+                                teacher_log_probs=data["teacher_log_probs"],
+                                cliprange=clip_ratio,
+                                cliprange_low=clip_ratio_low,
+                                cliprange_high=clip_ratio_high,
+                                clip_ratio_c=clip_ratio_c,
+                                pg_loss_coef=pg_loss_coef,
+                                loss_agg_mode=loss_agg_mode,
+                                eps=code_eps,
+                                h_norm2_min=code_h_norm2_min,
+                            )
+                            log_payload.update(branch_metrics)
+                        append_to_dict(metrics, log_payload)
+                    elif use_cord and projection_mode == "code_causal":
+                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
                         causal_adv = data["causal_future_ent_adv"] if (use_causal_code and "causal_future_ent_adv" in data) else None
                         code_surrogate_loss, raw_distill_val, code_metrics = compute_code_distillation_loss(
                             student_log_probs=log_prob,
@@ -667,7 +758,31 @@ class DataParallelPPOActor(BasePPOActor):
                             },
                         )
                     else:
+                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
                         (policy_loss * loss_scale).backward()
+                        if code_stats is not None:
+                            branch_metrics = compute_dual_branch_diagnostics(
+                                student_log_probs=log_prob,
+                                old_log_probs=old_log_prob,
+                                advantages=advantages,
+                                response_mask=response_mask,
+                                dot_q_h=code_stats["dot_q_h"],
+                                h_norm2=code_stats["h_norm2"],
+                                q_norm2=code_stats["q_norm2"],
+                                exact_entropy=code_stats.get("exact_entropy"),
+                                entropy=entropy,
+                                recipe="none",
+                                teacher_log_probs=None,
+                                cliprange=clip_ratio,
+                                cliprange_low=clip_ratio_low,
+                                cliprange_high=clip_ratio_high,
+                                clip_ratio_c=clip_ratio_c,
+                                pg_loss_coef=pg_loss_coef,
+                                loss_agg_mode=loss_agg_mode,
+                                eps=code_eps,
+                                h_norm2_min=code_h_norm2_min,
+                            )
+                            append_to_dict(metrics, branch_metrics)
 
                     data = {
                         "actor/pg_loss": pg_loss.detach().item(),
@@ -686,7 +801,7 @@ class DataParallelPPOActor(BasePPOActor):
 
                 if probe_micro_batch is not None and pre_probe_entropy is None:
                     with torch.no_grad():
-                        pre_ent, _ = self._forward_micro_batch(
+                        pre_ent, pre_lp = self._forward_micro_batch(
                             micro_batch=probe_micro_batch,
                             temperature=temperature,
                             calculate_entropy=True,
@@ -696,12 +811,18 @@ class DataParallelPPOActor(BasePPOActor):
                             loss_mask=probe_response_mask,
                             loss_agg_mode=self.config.loss_agg_mode,
                         ).item()
+                        if pre_probe_logp is None:
+                            pre_probe_logp = agg_loss(
+                                loss_mat=pre_lp,
+                                loss_mask=probe_response_mask,
+                                loss_agg_mode=self.config.loss_agg_mode,
+                            ).item()
 
                 grad_norm = self._optimizer_step()
                 step_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 if probe_micro_batch is not None and pre_probe_entropy is not None:
                     with torch.no_grad():
-                        post_ent, _ = self._forward_micro_batch(
+                        post_ent, post_lp = self._forward_micro_batch(
                             micro_batch=probe_micro_batch,
                             temperature=temperature,
                             calculate_entropy=True,
@@ -711,11 +832,22 @@ class DataParallelPPOActor(BasePPOActor):
                             loss_mask=probe_response_mask,
                             loss_agg_mode=self.config.loss_agg_mode,
                         ).item()
+                        post_probe_logp = agg_loss(
+                            loss_mat=post_lp,
+                            loss_mask=probe_response_mask,
+                            loss_agg_mode=self.config.loss_agg_mode,
+                        ).item()
                     step_metrics["actor/probe_pre_entropy"] = pre_probe_entropy
                     step_metrics["actor/probe_post_entropy"] = post_probe_entropy
                     step_metrics["actor/actual_entropy_drift"] = post_probe_entropy - pre_probe_entropy
+                    if pre_probe_logp is not None:
+                        step_metrics["actor/probe_pre_logp"] = pre_probe_logp
+                        step_metrics["actor/probe_post_logp"] = post_probe_logp
+                        step_metrics["actor/actual_logp_drift"] = post_probe_logp - pre_probe_logp
                 probe_micro_batch = None
                 probe_response_mask = None
+                pre_probe_entropy = None
+                pre_probe_logp = None
                 append_to_dict(metrics, step_metrics)
         self.actor_optimizer.zero_grad()
         return metrics

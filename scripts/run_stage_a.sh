@@ -56,7 +56,7 @@ exec python -m cord.launch train \
   --rollout-n 8 \
   --gpu-memory-utilization "${GPU_MEM_UTIL}" \
   --logger "${LOGGER}" \
-  --project-name code-opd-stage-a \
+  --project-name "${PROJECT_NAME:-code-opd-stage-a}" \
   --experiment-name "${TASK}-${METHOD}-s${SEED}" \
   --output-dir "${OUT_DIR}" \
-  "${EXTRA_ARGS[@]}"
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}

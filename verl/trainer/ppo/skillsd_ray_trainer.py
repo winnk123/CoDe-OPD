@@ -46,10 +46,16 @@ class SkillSDRayTrainer(RLSDRayTrainer):
         super().__init__(*args, **kwargs)
         self.rsi_evolver = rsi_evolver
         self.rsi_snapshot_dir = rsi_snapshot_dir
+        self._rsi_lp_cache = {}
 
-    def _infer_rsi_category(self, prompt_text: str, data_source=None) -> str:
+    def _infer_rsi_category(self, prompt_text: str, data_source=None, gamefile=None) -> str:
         if self.skill_provider is None:
             return "general_skills"
+        if gamefile is not None:
+            gf = str(gamefile)
+            for task_type, skill_name in self.skill_provider.task_to_skill.items():
+                if task_type in gf:
+                    return skill_name
         text_lower = prompt_text.lower()
         for task_type, keywords in self.skill_provider.task_keywords.items():
             if keywords and any(kw in text_lower for kw in keywords):
@@ -59,7 +65,7 @@ class SkillSDRayTrainer(RLSDRayTrainer):
             for task_type in self.skill_provider.task_to_skill:
                 if task_type in ds:
                     return self.skill_provider.task_to_skill[task_type]
-        return "general_skills"
+        return "other" if "other" in self.skill_provider.skill_contents else "general_skills"
 
     def _record_rsi_step(self, batch: DataProto) -> None:
         if self.rsi_evolver is None:
@@ -87,6 +93,8 @@ class SkillSDRayTrainer(RLSDRayTrainer):
         prompt_ids_list = []
         attn_masks_list = []
         response_ids_list = []
+        ep_rew_arr = np.asarray(ep_rewards, dtype=np.float32)
+        success_thresh = 5.0 if (ep_rew_arr.size > 0 and float(np.max(ep_rew_arr)) > 1.5) else 0.5
         for i in range(n_rows):
             p_ids = input_ids[i, :prompt_len]
             p_mask = attention_mask[i, :prompt_len]
@@ -97,9 +105,9 @@ class SkillSDRayTrainer(RLSDRayTrainer):
 
             observations.append(prompt_text[-1200:])
             actions.append(action_text)
-            categories.append(self._infer_rsi_category(prompt_text, data_sources[i]))
-            rew = float(ep_rewards[i])
-            successes.append(1.0 if rew >= 5.0 else 0.0)
+            categories.append(self._infer_rsi_category(prompt_text, data_sources[i], gamefiles[i]))
+            rew = float(ep_rew_arr[i])
+            successes.append(1.0 if rew >= success_thresh else 0.0)
             prompt_ids_list.append(input_ids[i])
             attn_masks_list.append(attention_mask[i])
             response_ids_list.append(responses[i])
@@ -152,6 +160,31 @@ class SkillSDRayTrainer(RLSDRayTrainer):
         if not input_ids_list:
             return 0.0
 
+        # Pad variable-length tensors safely across steps (left-pad prompts, right-pad responses).
+        pad_id = getattr(self.tokenizer, "pad_token_id", 0) or 0
+        max_resp_len = max(r.size(0) for r in resp_list)
+        max_prompt_len = max(inp.size(0) - r.size(0) for inp, r in zip(input_ids_list, resp_list))
+        norm_inp, norm_attn, norm_resp, norm_mask, norm_old_lp = [], [], [], [], []
+        for inp, att, r_ids, r_m, o_lp in zip(input_ids_list, attn_list, resp_list, mask_list, old_lp_list):
+            p_len = inp.size(0) - r_ids.size(0)
+            p_ids, p_att = inp[:p_len], att[:p_len]
+            r_att = att[p_len:]
+            if p_len < max_prompt_len:
+                pad_p = max_prompt_len - p_len
+                p_ids = torch.cat([torch.full((pad_p,), pad_id, dtype=p_ids.dtype), p_ids])
+                p_att = torch.cat([torch.zeros(pad_p, dtype=p_att.dtype), p_att])
+            if r_ids.size(0) < max_resp_len:
+                pad_r = max_resp_len - r_ids.size(0)
+                r_ids = torch.cat([r_ids, torch.full((pad_r,), pad_id, dtype=r_ids.dtype)])
+                r_att = torch.cat([r_att, torch.zeros(pad_r, dtype=r_att.dtype)])
+                r_m = torch.cat([r_m, torch.zeros(pad_r, dtype=r_m.dtype)])
+                o_lp = torch.cat([o_lp, torch.zeros(pad_r, dtype=o_lp.dtype)])
+            norm_inp.append(torch.cat([p_ids, r_ids]))
+            norm_attn.append(torch.cat([p_att, r_att]))
+            norm_resp.append(r_ids)
+            norm_mask.append(r_m)
+            norm_old_lp.append(o_lp)
+
         non_tensors = {}
         if any(x is not None for x in ds_list):
             non_tensors["data_source"] = np.array(ds_list, dtype=object)
@@ -160,9 +193,9 @@ class SkillSDRayTrainer(RLSDRayTrainer):
 
         eval_dp = DataProto.from_dict(
             tensors={
-                "input_ids": torch.stack(input_ids_list, dim=0),
-                "attention_mask": torch.stack(attn_list, dim=0),
-                "responses": torch.stack(resp_list, dim=0),
+                "input_ids": torch.stack(norm_inp, dim=0),
+                "attention_mask": torch.stack(norm_attn, dim=0),
+                "responses": torch.stack(norm_resp, dim=0),
             },
             non_tensors=non_tensors,
         )
@@ -171,18 +204,25 @@ class SkillSDRayTrainer(RLSDRayTrainer):
 
         skill_key = self.skill_provider.task_to_skill.get(category, category)
         orig_text = self.skill_provider.skill_contents.get(skill_key, base_skill_text)
+
+        def _cached_teacher_lp(skill_text: str) -> torch.Tensor:
+            ckey = (self.global_steps, skill_key, len(norm_inp), hash(skill_text))
+            if ckey in self._rsi_lp_cache:
+                return self._rsi_lp_cache[ckey]
+            self.skill_provider.skill_contents[skill_key] = skill_text
+            lp_padded = self._compute_teacher_log_probs(padded_dp)
+            lp_out = unpad_dataproto(DataProto.from_dict(tensors={"lp": lp_padded}), pad_size).batch["lp"].cpu()
+            self._rsi_lp_cache[ckey] = lp_out
+            return lp_out
+
         try:
-            self.skill_provider.skill_contents[skill_key] = base_skill_text
-            base_lp_padded = self._compute_teacher_log_probs(padded_dp)
-            self.skill_provider.skill_contents[skill_key] = candidate_skill_text
-            cand_lp_padded = self._compute_teacher_log_probs(padded_dp)
+            base_lp = _cached_teacher_lp(base_skill_text)
+            cand_lp = _cached_teacher_lp(candidate_skill_text)
         finally:
             self.skill_provider.skill_contents[skill_key] = orig_text
 
-        base_lp = unpad_dataproto(DataProto.from_dict(tensors={"lp": base_lp_padded}), pad_size).batch["lp"].cpu()
-        cand_lp = unpad_dataproto(DataProto.from_dict(tensors={"lp": cand_lp_padded}), pad_size).batch["lp"].cpu()
-        masks = torch.stack(mask_list, dim=0).cpu()
-        old_lps = torch.stack(old_lp_list, dim=0).cpu()
+        masks = torch.stack(norm_mask, dim=0).cpu()
+        old_lps = torch.stack(norm_old_lp, dim=0).cpu()
         pos_idx = [i for i, flag in enumerate(is_pos_list) if flag]
         neg_idx = [i for i, flag in enumerate(is_pos_list) if not flag]
 
@@ -402,6 +442,7 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                         with _timer("rsi_evolve", timing_raw):
                             self._record_rsi_step(batch)
                             if self.rsi_evolver.should_evolve(self.global_steps):
+                                self._rsi_lp_cache.clear()
                                 score_fn = None if self.rsi_evolver.config.naive_mode else self._score_rsi_candidate
                                 rsi_metrics = self.rsi_evolver.evolve(
                                     global_step=self.global_steps,

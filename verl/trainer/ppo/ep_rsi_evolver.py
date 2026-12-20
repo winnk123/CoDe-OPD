@@ -255,8 +255,17 @@ class RollingTrajectoryBuffer:
 
         added = 0
         for t_uid, idxs in grouped.items():
-            # Sort turns by (turn_step, original_row_index)
+            # Sort turns by (turn_step, original_row_index) and deduplicate repeated
+            # turn_steps introduced by adjust_batch(..., mode="copy").
             sorted_idxs = sorted(idxs, key=lambda idx: (_to_scalar_int(turn_steps[idx]), idx))
+            dedup_idxs: List[int] = []
+            seen_turns = set()
+            for idx in sorted_idxs:
+                ts_val = _to_scalar_int(turn_steps[idx])
+                if ts_val not in seen_turns:
+                    seen_turns.add(ts_val)
+                    dedup_idxs.append(idx)
+            sorted_idxs = dedup_idxs
 
             rec_uid = str(uids[sorted_idxs[0]])
             rec_category = ""
@@ -1021,7 +1030,7 @@ class EPRSIEvolver:
 
         for category in self.buffer.categories():
             skill_key = category if category in skill_contents else task_to_skill.get(category)
-            if not skill_key or skill_key not in skill_contents:
+            if not skill_key or skill_key == "general_skills" or skill_key not in skill_contents:
                 continue
 
             current_text = skill_contents[skill_key]
@@ -1124,21 +1133,22 @@ class EPRSIEvolver:
                         cat_rejected.append({"rule": cand, "delta_rsi": delta_rsi})
 
                 # Leave-one-out marginal Delta_RSI pruning when exceeding category_cap
-                while len(working_rules) > category_cap:
-                    full_text = format_numbered_rules(header, working_rules)
-                    loo_scores: List[Tuple[float, int]] = []
-                    for idx in range(len(working_rules)):
-                        minus_rules = [r for j, r in enumerate(working_rules) if j != idx]
-                        minus_text = format_numbered_rules(header, minus_rules)
-                        marginal = _extract_delta_rsi(
-                            score_candidate_fn(category, full_text, minus_text, pos_trajs, neg_trajs)
-                        )
-                        loo_scores.append((marginal, idx))
-                    # Prune lowest marginal-gain rule (tie-break: oldest index first)
-                    min_marginal, prune_idx = min(loo_scores, key=lambda pair: (pair[0], pair[1]))
-                    removed = working_rules.pop(prune_idx)
-                    num_pruned += 1
-                    cat_pruned.append({"rule": removed, "marginal_delta_rsi": min_marginal})
+                if cat_admitted:
+                    while len(working_rules) > category_cap:
+                        full_text = format_numbered_rules(header, working_rules)
+                        loo_scores: List[Tuple[float, int]] = []
+                        for idx in range(len(working_rules)):
+                            minus_rules = [r for j, r in enumerate(working_rules) if j != idx]
+                            minus_text = format_numbered_rules(header, minus_rules)
+                            marginal = _extract_delta_rsi(
+                                score_candidate_fn(category, full_text, minus_text, pos_trajs, neg_trajs)
+                            )
+                            loo_scores.append((marginal, idx))
+                        # Prune lowest marginal-gain rule (tie-break: oldest index first)
+                        min_marginal, prune_idx = min(loo_scores, key=lambda pair: (pair[0], pair[1]))
+                        removed = working_rules.pop(prune_idx)
+                        num_pruned += 1
+                        cat_pruned.append({"rule": removed, "marginal_delta_rsi": min_marginal})
 
             new_text = format_numbered_rules(header, working_rules)
             if new_text != current_text:

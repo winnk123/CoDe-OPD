@@ -39,10 +39,12 @@ export STEPS="${STEPS:-150}"
 export LOGGER="${LOGGER:-console}"
 export OUT_ROOT="${OUT_ROOT:-${REPO_ROOT}/outputs/h200_stage_a_tp2_${TASK}_s${SEED}}"
 SKIP_EVAL="${SKIP_EVAL:-0}"
+SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
 AUTO_SETUP_WEBSHOP="${AUTO_SETUP_WEBSHOP:-1}"
 EXPORT_HF="${EXPORT_HF:-1}"
 EXPORT_STEPS="${EXPORT_STEPS:-60 150}"
 MODELSCOPE_REPO="${MODELSCOPE_REPO:-}"
+BUNDLE_NAME="${BUNDLE_NAME:-dual_branch_h200_${TASK}_tp${TP}_s${SEED}_summary_bundle.tar.gz}"
 
 # Keep Hopper NVLink enabled; disable CUDA cumem pool conflicts.
 # Note: VLLM_USE_V1 / VLLM_ATTENTION_BACKEND are auto-configured by cord/launch.py per installed vLLM version.
@@ -70,6 +72,7 @@ echo "SEED / SAVE_FREQ : ${SEED} / ${SAVE_FREQ}"
 echo "OUT_ROOT         : ${OUT_ROOT}"
 echo "============================================================"
 
+if [[ "${SKIP_PREFLIGHT}" != "1" ]]; then
 # 1. GPU, disk, and runtime dependency preflight
 echo ""
 echo "[Preflight 1/4] Checking GPUs, disk space (>=190 GiB free), and runtime packages..."
@@ -81,9 +84,11 @@ if [[ "${GPU_COUNT}" -lt "${GPUS}" ]]; then
 fi
 mkdir -p "${OUT_ROOT}"
 FREE_GIB="$(df -BG --output=avail "${OUT_ROOT}" | tail -n 1 | tr -dc '0-9')"
-echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB"
-if [[ "${FREE_GIB}" -lt 190 ]]; then
-  echo "ERROR: Need >=190 GiB free disk on ${OUT_ROOT} (64 GiB reserve + 5 checkpoints + HF exports), found ${FREE_GIB} GiB. Point OUT_ROOT to a larger disk." >&2
+NUM_ARMS="$(wc -w <<< "${ARMS}" | tr -d ' ')"
+REQ_GIB=$((190 + 75 * (NUM_ARMS > 0 ? NUM_ARMS - 1 : 0)))
+echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB (required >= ${REQ_GIB} GiB for ${NUM_ARMS} arm(s) at SAVE_FREQ=${SAVE_FREQ})"
+if [[ "${FREE_GIB}" -lt "${REQ_GIB}" ]]; then
+  echo "ERROR: Need >=${REQ_GIB} GiB free disk on ${OUT_ROOT} (64 GiB reserve + checkpoints + HF exports for ${NUM_ARMS} arms), found ${FREE_GIB} GiB. Point OUT_ROOT to a larger disk or set SAVE_FREQ=60." >&2
   exit 1
 fi
 python - << 'PYEOF'
@@ -140,19 +145,33 @@ elif [[ "${TASK}" == "alfworld" ]]; then
   echo "Verified ALFWORLD_DATA=${ALFWORLD_DATA}"
 fi
 
-# 3. CoDe & EP-RSI unit tests on H200 PyTorch/CUDA stack
+# 3. CoDe, Dual-Branch Ablation & EP-RSI unit tests on H200 PyTorch/CUDA stack
 echo ""
-echo "[Preflight 3/4] Running CoDe (v1+v2) & EP-RSI unit tests..."
+echo "[Preflight 3/4] Running CoDe, Dual-Branch (E01-E10) & EP-RSI unit tests..."
 PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" python tests/test_code_projection.py
+if [[ -f "tests/test_dual_branch_ablation.py" ]]; then
+  PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" python -m pytest -q tests/test_dual_branch_ablation.py
+fi
 if [[ -f "tests/test_ep_rsi_evolver.py" ]]; then
   PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" python tests/test_ep_rsi_evolver.py
 fi
 
 echo ""
-echo "[Preflight 4/4] All preflight checks passed. Starting Stage A training..."
+echo "[Preflight 4/4] All preflight checks passed. Starting training..."
+else
+  mkdir -p "${OUT_ROOT}"
+  if [[ "${TASK}" == "webshop" ]]; then
+    export WEBSHOP_DATA="${WEBSHOP_DATA:-${REPO_ROOT}/data/webshop}"
+    export WEBSHOP_INDEX="${WEBSHOP_INDEX:-${WEBSHOP_DATA}/indexes}"
+  elif [[ "${TASK}" == "alfworld" ]]; then
+    export ALFWORLD_DATA="${ALFWORLD_DATA:-${REPO_ROOT}/data/alfworld}"
+  fi
+  echo "[Preflight] Skipped (SKIP_PREFLIGHT=1; verified by parent launcher)."
+fi
 
-BUNDLE="${OUT_ROOT}/stage_a_h200_${TASK}_tp2_s${SEED}_summary_bundle.tar.gz"
+BUNDLE="${OUT_ROOT}/${BUNDLE_NAME}"
 HF_ROOT="${OUT_ROOT}/hf_checkpoints"
+LOCK_FILE="${OUT_ROOT}/.archive_upload.lock"
 
 # 4. Run each arm: train -> 500-goal 4-pass eval -> verify -> immediate per-arm HF export & ModelScope upload
 for method in ${ARMS}; do
@@ -189,23 +208,6 @@ for method in ${ARMS}; do
     --gpus "${GPUS}" \
     --steps "${STEPS}"
 
-  echo ""
-  echo ">>> [ARCHIVE] Packaging updated summary bundle after ${method}..."
-  (
-    cd "${OUT_ROOT}"
-    find . -maxdepth 6 \( \
-      -name "metrics.jsonl" -o \
-      -name "summary.json" -o \
-      -name "per_pass.json" -o \
-      -name "config.json" -o \
-      -name "command.txt" -o \
-      -name "provenance.json" -o \
-      -name "run.log" -o \
-      -name "skills_step_*.json" \
-    \) -print0 | tar --null -czf "${BUNDLE}" --files-from=-
-  )
-  ls -lh "${BUNDLE}"
-
   if [[ "${EXPORT_HF}" == "1" ]]; then
     mkdir -p "${HF_ROOT}"
     for step in ${EXPORT_STEPS}; do
@@ -219,14 +221,43 @@ for method in ${ARMS}; do
     done
   fi
 
-  if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
+  _archive_and_upload() {
     echo ""
-    echo ">>> [UPLOAD] Immediately uploading ${method} bundle & HF checkpoints to ModelScope: ${MODELSCOPE_REPO}..."
-    UPLOAD_ARGS=(--repo-id "${MODELSCOPE_REPO}" --bundle "${BUNDLE}")
-    if [[ -d "${HF_ROOT}" ]]; then
-      UPLOAD_ARGS+=(--hf-root "${HF_ROOT}")
+    echo ">>> [ARCHIVE] Packaging updated summary bundle after ${method}..."
+    (
+      cd "${OUT_ROOT}"
+      find . -maxdepth 6 \( \
+        -name "metrics.jsonl" -o \
+        -name "summary.json" -o \
+        -name "per_pass.json" -o \
+        -name "config.json" -o \
+        -name "command.txt" -o \
+        -name "provenance.json" -o \
+        -name "run.log" -o \
+        -name "skills_step_*.json" \
+      \) -print0 | tar --null -czf "${BUNDLE}.tmp" --files-from=-
+      mv -f "${BUNDLE}.tmp" "${BUNDLE}"
+    )
+    ls -lh "${BUNDLE}"
+
+    if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
+      echo ""
+      echo ">>> [UPLOAD] Immediately uploading ${method} bundle & HF checkpoints to ModelScope: ${MODELSCOPE_REPO}..."
+      UPLOAD_ARGS=(--repo-id "${MODELSCOPE_REPO}" --bundle "${BUNDLE}")
+      if [[ -d "${HF_ROOT}" ]]; then
+        UPLOAD_ARGS+=(--hf-root "${HF_ROOT}")
+      fi
+      python scripts/export_hf_and_upload.py upload "${UPLOAD_ARGS[@]}"
     fi
-    python scripts/export_hf_and_upload.py upload "${UPLOAD_ARGS[@]}"
+  }
+
+  if command -v flock >/dev/null 2>&1; then
+    (
+      flock -x 200
+      _archive_and_upload
+    ) 200>"${LOCK_FILE}"
+  else
+    _archive_and_upload
   fi
 done
 

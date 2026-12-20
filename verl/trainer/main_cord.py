@@ -24,11 +24,17 @@ def run_cord(config) -> None:
         runtime_env = OmegaConf.merge(default_runtime_env, runtime_env_kwargs)
         ray_init_kwargs = OmegaConf.create({**ray_init_kwargs, "runtime_env": runtime_env})
         kwargs = OmegaConf.to_container(ray_init_kwargs)
-        runtime_dir = Path(__file__).resolve().parents[2] / "r"
-        runtime_dir.mkdir(exist_ok=True)
-        # The kernel alias keeps Unix socket paths short without relocating files.
-        short_dir = Path(f"/proc/{os.getpid()}/cwd/r")
-        kwargs["_temp_dir"] = str(short_dir if short_dir.exists() and os.path.samefile(short_dir, runtime_dir) else runtime_dir)
+        env_ray_tmp = os.environ.get("RAY_TMPDIR", "").strip()
+        if env_ray_tmp:
+            runtime_dir = Path(env_ray_tmp)
+            runtime_dir.mkdir(parents=True, exist_ok=True)
+            kwargs["_temp_dir"] = str(runtime_dir)
+        else:
+            runtime_dir = Path(__file__).resolve().parents[2] / "r"
+            runtime_dir.mkdir(exist_ok=True)
+            # The kernel alias keeps Unix socket paths short without relocating files.
+            short_dir = Path(f"/proc/{os.getpid()}/cwd/r")
+            kwargs["_temp_dir"] = str(short_dir if short_dir.exists() and os.path.samefile(short_dir, runtime_dir) else runtime_dir)
         env_workers = config.data.train_batch_size * config.env.rollout.n + config.data.val_batch_size
         kwargs["num_cpus"] = math.ceil(env_workers * config.env.resources_per_worker.num_cpus) + config.trainer.n_gpus_per_node + 4
         kwargs["include_dashboard"] = False
@@ -52,20 +58,24 @@ class CORDTaskRunner:
 
         OmegaConf.resolve(config)
 
+        from verl.trainer.ppo.cord_utils import VALID_PROJECTION_MODES
+
         cord_cfg = config.algorithm.cord
         recipe = cord_cfg.recipe
         projection_mode = cord_cfg.get("projection_mode", "cord")
         code_eps = float(cord_cfg.get("code_eps", 1e-8))
+        h_norm2_min = float(cord_cfg.get("h_norm2_min", 1e-12))
         if recipe not in ("none", "skillsd", "sdar"):
             raise ValueError("CORD recipe must be none, skillsd, or sdar")
-        if projection_mode not in ("none", "cord", "code", "code_causal"):
-            raise ValueError("projection_mode must be none, cord, code, or code_causal")
+        if projection_mode not in VALID_PROJECTION_MODES:
+            raise ValueError(f"projection_mode must be one of {VALID_PROJECTION_MODES}, got {projection_mode}")
         use_cord_loss = recipe != "none"
         with open_dict(config):
             config.actor_rollout_ref.actor.use_cord_loss = use_cord_loss
             config.actor_rollout_ref.actor.cord_recipe = recipe
             config.actor_rollout_ref.actor.cord_projection_mode = projection_mode
             config.actor_rollout_ref.actor.code_eps = code_eps
+            config.actor_rollout_ref.actor.code_h_norm2_min = h_norm2_min
 
         local_path = copy_to_local(
             config.actor_rollout_ref.model.path,
@@ -169,7 +179,7 @@ class CORDTaskRunner:
         rsi_evolver = None
         rsi_snapshot_dir = None
         rsi_cfg = config.algorithm.get("rsi", None)
-        if rsi_cfg is not None and rsi_cfg.get("enabled", False):
+        if rsi_cfg is not None and rsi_cfg.get("enabled", False) and not config.trainer.get("val_only", False):
             from verl.trainer.ppo.ep_rsi_evolver import EPRSIConfig, EPRSIEvolver
 
             api_base = str(rsi_cfg.get("summarizer_api_base", "")).strip()
@@ -188,7 +198,10 @@ class CORDTaskRunner:
             rsi_snapshot_dir = rsi_cfg.get("snapshot_dir", None)
             print(f"EP-RSI enabled: evolve_freq={ep_cfg.evolve_freq} | naive_mode={ep_cfg.naive_mode} | summarizer={ep_cfg.summarizer_model}")
 
-        print(f"Distillation recipe: {recipe} | projection_mode: {projection_mode} | code_eps: {code_eps}")
+        print(
+            f"Distillation recipe: {recipe} | projection_mode: {projection_mode} "
+            f"| code_eps: {code_eps} | h_norm2_min: {h_norm2_min}"
+        )
 
         from verl.trainer.ppo.skillsd_ray_trainer import SkillSDRayTrainer
 

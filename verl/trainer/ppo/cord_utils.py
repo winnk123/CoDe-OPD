@@ -13,7 +13,23 @@ CORD_RECIPES = {
     "sdar": {"coefficient": 0.01, "estimator": "k1", "gate_beta": 5.0},
 }
 
-VALID_PROJECTION_MODES = ("none", "cord", "code", "code_causal")
+DUAL_BRANCH_PROJECTION_MODES = (
+    "proj_opsd",
+    "proj_grpo",
+    "proj_both",
+    "proj_sum",
+    "proj_opsd_both_drop",
+    "proj_opsd_conflict",
+    "opsd_norm_match",
+)
+
+VALID_PROJECTION_MODES = (
+    "none",
+    "cord",
+    "code",
+    "code_causal",
+    *DUAL_BRANCH_PROJECTION_MODES,
+)
 
 
 def compute_cord_loss(
@@ -60,24 +76,31 @@ def compute_code_vocab_stats(logits_2d: torch.Tensor, chunk_size: int = 256):
     n_tokens = logits_2d.shape[0]
     device = logits_2d.device
     dot_q_h = torch.empty(n_tokens, device=device, dtype=torch.float64)
-    h_norm2 = torch.empty(n_tokens, device=device, dtype=torch.float32)
+    h_norm2 = torch.empty(n_tokens, device=device, dtype=torch.float64)
     q_norm2 = torch.empty(n_tokens, device=device, dtype=torch.float64)
     exact_entropy = torch.empty(n_tokens, device=device, dtype=torch.float64)
+    is_fp64 = logits_2d.dtype == torch.float64
     for start in range(0, n_tokens, chunk_size):
         end = min(start + chunk_size, n_tokens)
-        z = logits_2d[start:end].float()
-        log_q = F.log_softmax(z, dim=-1)
-        q = log_q.exp()
-        log_q64 = log_q.double()
-        q64 = q.double()
+        if is_fp64:
+            z64 = logits_2d[start:end]
+            log_q64 = F.log_softmax(z64, dim=-1)
+            q64 = log_q64.exp()
+            max_idx = z64.argmax(dim=-1, keepdim=True)
+        else:
+            z = logits_2d[start:end].float()
+            log_q = F.log_softmax(z, dim=-1)
+            q = log_q.exp()
+            log_q64 = log_q.double()
+            q64 = q.double()
+            max_idx = z.argmax(dim=-1, keepdim=True)
         entropy64 = -(q64 * log_q64).sum(dim=-1, keepdim=True)
         h64 = -q64 * (log_q64 + entropy64)
         dot_q_h[start:end] = (q64 * h64).sum(dim=-1)
-        h_norm2[start:end] = (h64 * h64).sum(dim=-1).float()
+        h_norm2[start:end] = (h64 * h64).sum(dim=-1)
         exact_entropy[start:end] = entropy64.squeeze(-1)
         # Compute ||q_t||_2^2 in float64 using max-split to prevent catastrophic
         # cancellation in ||e_{y_t} - q_t||_2^2 on near-one-hot tokens.
-        max_idx = z.argmax(dim=-1, keepdim=True)
         log_q_max = log_q64.gather(-1, max_idx).squeeze(-1)
         p_other_max = -torch.expm1(log_q_max)
         q_sq = q64.square()
@@ -142,49 +165,72 @@ def compute_causal_group_future_entropy_adv(
             g_tok[:, t] = running / l_ref
 
     # 3. Cross-turn strictly-future discounted entropy across subsequent turns of same traj_uid.
+    #    Deduplicate by (traj_uid, turn_step) so adjust_batch(..., mode="copy") duplicates
+    #    never double-count a turn as its own future turn or leak into its own LOO baseline.
     mean_ent_cpu = mean_turn_ent.cpu().tolist()
-    traj_to_rows = defaultdict(list)
+    unique_turn_rep = {}  # (traj_uid, turn_step) -> representative row index
+    traj_to_unique = defaultdict(list)
     for r in range(n_rows):
-        traj_to_rows[str(traj_uids[r])].append((int(turn_steps[r]), r))
+        tt_key = (str(traj_uids[r]), int(turn_steps[r]))
+        if tt_key not in unique_turn_rep:
+            unique_turn_rep[tt_key] = r
+            traj_to_unique[str(traj_uids[r])].append((int(turn_steps[r]), r))
 
-    g_turn_cpu = [0.0] * n_rows
-    for _, pairs in traj_to_rows.items():
+    g_turn_by_tt = {}
+    for t_uid, pairs in traj_to_unique.items():
         pairs.sort(key=lambda item: item[0])
         running_turn = 0.0
-        for _, r in reversed(pairs):
-            g_turn_cpu[r] = running_turn
+        for t_step, r in reversed(pairs):
+            g_turn_by_tt[(t_uid, t_step)] = running_turn
             running_turn = mean_ent_cpu[r] + rho_turn * running_turn
 
+    g_turn_cpu = [g_turn_by_tt[(str(traj_uids[r]), int(turn_steps[r]))] for r in range(n_rows)]
     g_turn = torch.tensor(g_turn_cpu, device=device, dtype=torch.float32).unsqueeze(-1)  # (N, 1)
     g_total = (g_tok + g_turn) * mask_f  # (N, T)
 
-    # 4. Within-prompt (uid, turn_step) leave-one-out baseline over turn-mean remaining entropy.
-    row_mean_g = (g_total.sum(dim=-1) / valid_lens.clamp_min(1.0)).cpu().tolist()
+    # 4. Position-matched within-prompt (uid, turn_step) leave-one-out baseline over
+    #    deduplicated trajectories (unique traj_uid per (uid, turn_step)).
     group_rows = defaultdict(list)
     turn_rows = defaultdict(list)
-    for r in range(n_rows):
-        key = (str(uids[r]), int(turn_steps[r]))
-        group_rows[key].append(r)
-        turn_rows[int(turn_steps[r])].append(r)
+    for tt_key, rep_r in unique_turn_rep.items():
+        key = (str(uids[rep_r]), int(turn_steps[rep_r]))
+        group_rows[key].append(rep_r)
+        turn_rows[int(turn_steps[rep_r])].append(rep_r)
 
-    baseline_cpu = [0.0] * n_rows
+    baseline_turn_by_tt = {}
+    raw_tok_adv_by_tt = {}
     for key, idxs in group_rows.items():
         if len(idxs) >= 2:
-            total_g = sum(row_mean_g[i] for i in idxs)
+            total_turn = sum(g_turn_cpu[i] for i in idxs)
             denom = float(len(idxs) - 1)
-            for i in idxs:
-                baseline_cpu[i] = (total_g - row_mean_g[i]) / denom
+            idx_t = torch.tensor(idxs, device=device, dtype=torch.long)
+            sub_g = g_tok.index_select(0, idx_t)       # (M, T)
+            sub_m = mask_f.index_select(0, idx_t)      # (M, T)
+            sum_g = (sub_g * sub_m).sum(dim=0, keepdim=True)  # (1, T)
+            cnt_m = sub_m.sum(dim=0, keepdim=True)            # (1, T)
+            other_cnt = cnt_m - sub_m                         # (M, T)
+            other_sum = sum_g - (sub_g * sub_m)               # (M, T)
+            loo_tok = torch.where(other_cnt > 0.0, other_sum / other_cnt.clamp_min(1.0), sub_g)
+            tok_adv_mat = (sub_g - loo_tok) * sub_m
+            for local_i, r in enumerate(idxs):
+                tt_key = (str(traj_uids[r]), int(turn_steps[r]))
+                baseline_turn_by_tt[tt_key] = (total_turn - g_turn_cpu[r]) / denom
+                raw_tok_adv_by_tt[tt_key] = tok_adv_mat[local_i]
         else:
             r = idxs[0]
+            tt_key = (str(traj_uids[r]), int(turn_steps[r]))
             t_idxs = turn_rows[int(turn_steps[r])]
             if len(t_idxs) >= 2:
-                total_t = sum(row_mean_g[i] for i in t_idxs)
-                baseline_cpu[r] = (total_t - row_mean_g[r]) / float(len(t_idxs) - 1)
+                total_t = sum(g_turn_cpu[i] for i in t_idxs)
+                baseline_turn_by_tt[tt_key] = (total_t - g_turn_cpu[r]) / float(len(t_idxs) - 1)
             else:
-                baseline_cpu[r] = row_mean_g[r]  # singleton -> zero causal adv (safe fallback to local CoDe)
+                baseline_turn_by_tt[tt_key] = g_turn_cpu[r]
+            raw_tok_adv_by_tt[tt_key] = torch.zeros_like(g_tok[r])
 
-    baseline = torch.tensor(baseline_cpu, device=device, dtype=torch.float32).unsqueeze(-1)  # (N, 1)
-    raw_adv = (g_total - baseline) * mask_f
+    baseline_turn_cpu = [baseline_turn_by_tt[(str(traj_uids[r]), int(turn_steps[r]))] for r in range(n_rows)]
+    baseline_turn = torch.tensor(baseline_turn_cpu, device=device, dtype=torch.float32).unsqueeze(-1)
+    raw_tok_adv = torch.stack([raw_tok_adv_by_tt[(str(traj_uids[r]), int(turn_steps[r]))] for r in range(n_rows)], dim=0)
+    raw_adv = ((g_turn - baseline_turn) + raw_tok_adv) * mask_f
 
     valid_mask_bool = mask_f > 0.0
     if valid_mask_bool.any():
@@ -244,11 +290,17 @@ def compute_closed_loop_probes(
     mask_bool = mask_f > 0.0
 
     # 1. Within-group action diversity across (uid, turn_step) and specifically turn 0.
+    #    Deduplicate by (traj_uid, turn_step) so adjust_batch copy-padding does not deflate diversity.
     resp_cpu = responses.detach().cpu().tolist()
     mask_cpu = mask_bool.cpu().tolist()
     group_actions = defaultdict(list)
     turn0_actions = defaultdict(list)
+    seen_tt = set()
     for r in range(n_rows):
+        tt_key = (str(traj_uids[r]), int(turn_steps[r]))
+        if tt_key in seen_tt:
+            continue
+        seen_tt.add(tt_key)
         toks = tuple(tok for tok, m in zip(resp_cpu[r], mask_cpu[r]) if m)
         uid_s = str(uids[r])
         t_step = int(turn_steps[r])
@@ -439,6 +491,547 @@ def compute_code_distillation_loss(
         code_metrics["actor/code_causal_flux_neg_frac"] = proj_tok_ratio.item()
         code_metrics["actor/code_causal_only_intercept_frac"] = causal_only_intercept.item()
     return surrogate_loss, raw_distill_loss, code_metrics
+
+
+@torch.no_grad()
+def compute_grpo_ascent_coeff(
+    old_log_prob: torch.Tensor,
+    log_prob: torch.Tensor,
+    advantages: torch.Tensor,
+    cliprange: float = 0.2,
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+    clip_ratio_c: float = 3.0,
+    pg_loss_coef: float = 1.0,
+) -> torch.Tensor:
+    """Compute exact per-token GRPO/PPO ascent coefficient c_{r,t}.
+
+    Matches the exact active-branch derivative of ``compute_policy_loss`` in
+    ``verl.trainer.ppo.core_algos`` including asymmetric ``cliprange_low`` /
+    ``cliprange_high``, dual-clip ``clip_ratio_c`` for ``advantages < 0``,
+    zero-advantage tokens, PyTorch boundary tie-breaking, and ``pg_loss_coef``:
+
+        r_t = -d(pg_loss_coef * L_GRPO_t) / dz_t = c_{r,t} * (e_{y_t} - p_t).
+
+    Does NOT include entropy bonus or reference KL terms.
+    """
+    assert clip_ratio_c > 1.0, (
+        f"The lower bound of clip_ratio_c for dual-clip PPO should be greater than 1.0, got {clip_ratio_c}."
+    )
+    if cliprange_low is None:
+        cliprange_low = cliprange
+    if cliprange_high is None:
+        cliprange_high = cliprange
+
+    work_dtype = torch.float64 if log_prob.dtype == torch.float64 else torch.float32
+    lp = log_prob.detach().to(work_dtype)
+    olp = old_log_prob.detach().to(work_dtype)
+    adv = advantages.detach().to(work_dtype)
+
+    ratio = torch.exp(lp - olp)
+    low_bound = 1.0 - cliprange_low
+    high_bound = 1.0 + cliprange_high
+
+    pg_losses1 = -adv * ratio
+    clipped_ratio = torch.clamp(ratio, low_bound, high_bound)
+    pg_losses2 = -adv * clipped_ratio
+    clip_pg_losses1 = torch.maximum(pg_losses1, pg_losses2)
+    pg_losses3 = -adv * clip_ratio_c
+
+    # Exact derivatives d(loss_branch) / d(log_prob) matching PyTorch autograd.
+    zeros = torch.zeros_like(pg_losses1)
+    d1 = pg_losses1  # d(-adv * ratio)/d(log_prob) == -adv * ratio
+    in_clip = (ratio >= low_bound) & (ratio <= high_bound)
+    d2 = torch.where(in_clip, pg_losses1, zeros)
+
+    d_clip1 = torch.where(
+        pg_losses1 > pg_losses2,
+        d1,
+        torch.where(pg_losses2 > pg_losses1, d2, 0.5 * (d1 + d2)),
+    )
+    # d(pg_losses3)/d(log_prob) == 0 since pg_losses3 = -adv * clip_ratio_c.
+    d_clip2 = torch.where(
+        clip_pg_losses1 < pg_losses3,
+        d_clip1,
+        torch.where(pg_losses3 < clip_pg_losses1, zeros, 0.5 * d_clip1),
+    )
+
+    d_pg = torch.where(adv < 0.0, d_clip2, d_clip1)
+    d_pg = torch.where(adv == 0.0, zeros, d_pg)
+
+    c_r = (-float(pg_loss_coef)) * d_pg
+    return c_r.double()
+
+
+@torch.no_grad()
+def compute_opsd_ascent_coeff(
+    student_log_probs: torch.Tensor,
+    teacher_log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    recipe: str,
+    opsd_coef: float = None,
+):
+    """Compute exact per-token OPSD ascent coefficient c_{s,t} and raw loss.
+
+    Matches ``compute_cord_loss`` for ``none``, ``skillsd`` (importance-weighted
+    k3 with ratio cap 2 and ``-ell`` cap 20), and ``sdar`` (detached sigmoid
+    gate), scaled by ``lambda = CORD_RECIPES[recipe]["coefficient"]`` (or
+    ``opsd_coef`` if explicitly provided):
+
+        s_t = -d(lambda * L_OPSD_t) / dz_t = c_{s,t} * (e_{y_t} - p_t).
+
+    Returns ``(c_s, raw_per_token_loss)`` in float64, where
+    ``raw_per_token_loss`` is unweighted by ``lambda``.
+    """
+    if recipe not in CORD_RECIPES:
+        raise ValueError(f"Unknown CORD recipe: {recipe}")
+    coeff = float(CORD_RECIPES[recipe]["coefficient"] if opsd_coef is None else opsd_coef)
+    if recipe == "none" or coeff == 0.0 or teacher_log_probs is None:
+        zeros = torch.zeros_like(student_log_probs, dtype=torch.float64)
+        return zeros, zeros
+
+    work_dtype = torch.float64 if student_log_probs.dtype == torch.float64 else torch.float32
+    s_det = student_log_probs.detach().to(work_dtype)
+    t_det = teacher_log_probs.detach().to(work_dtype)
+    o_det = old_log_probs.detach().to(work_dtype)
+    ell = s_det - t_det
+
+    if recipe == "skillsd":
+        neg_ell = -ell
+        exp_neg_ell = torch.exp(neg_ell.clamp(max=20.0))
+        base = exp_neg_ell - 1.0 + ell
+        dbase_ds = 1.0 - torch.where(neg_ell <= 20.0, exp_neg_ell, torch.zeros_like(exp_neg_ell))
+        log_ratio = s_det - o_det
+        raw_ratio = torch.exp(log_ratio.clamp(max=10.0))
+        ratio = raw_ratio.clamp(max=2.0)
+        dratio_ds = torch.where(
+            (log_ratio <= 10.0) & (raw_ratio <= 2.0),
+            raw_ratio,
+            torch.zeros_like(raw_ratio),
+        )
+        raw_per_token_loss = ratio * base
+        c_s_unscaled = -(dratio_ds * base + ratio * dbase_ds)
+    else:
+        gate = torch.sigmoid(5.0 * (t_det - s_det))
+        raw_per_token_loss = -ell * gate
+        c_s_unscaled = gate
+
+    c_s = coeff * c_s_unscaled
+    return c_s.double(), raw_per_token_loss.double()
+
+
+@torch.no_grad()
+def _compute_dual_branch_plan(
+    student_log_probs: torch.Tensor,
+    entropy: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    dot_q_h: torch.Tensor,
+    h_norm2: torch.Tensor,
+    q_norm2: torch.Tensor,
+    projection_mode: str = "proj_opsd",
+    recipe: str = "skillsd",
+    teacher_log_probs: torch.Tensor = None,
+    exact_entropy: torch.Tensor = None,
+    cliprange: float = 0.2,
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+    clip_ratio_c: float = 3.0,
+    pg_loss_coef: float = 1.0,
+    loss_agg_mode: str = "token-mean",
+    eps: float = 1e-8,
+    h_norm2_min: float = 1e-12,
+    s_norm2_min: float = 0.0,
+    opsd_coef: float = None,
+):
+    """Compute detached dual-branch surrogate coefficients and Section 5 diagnostics."""
+    allowed_modes = ("none", "code", *DUAL_BRANCH_PROJECTION_MODES)
+    if projection_mode not in allowed_modes:
+        raise ValueError(f"Unsupported dual-branch projection_mode: {projection_mode}")
+    if recipe not in CORD_RECIPES:
+        raise ValueError(f"Unknown CORD recipe: {recipe}")
+
+    mask_f = response_mask.detach().double()
+    mask_bool = mask_f > 0.0
+    has_valid = bool(mask_bool.any().item())
+
+    c_r = compute_grpo_ascent_coeff(
+        old_log_prob=old_log_probs,
+        log_prob=student_log_probs,
+        advantages=advantages,
+        cliprange=cliprange,
+        cliprange_low=cliprange_low,
+        cliprange_high=cliprange_high,
+        clip_ratio_c=clip_ratio_c,
+        pg_loss_coef=pg_loss_coef,
+    )
+    c_s, raw_per_token_loss = compute_opsd_ascent_coeff(
+        student_log_probs=student_log_probs,
+        teacher_log_probs=teacher_log_probs,
+        old_log_probs=old_log_probs,
+        recipe=recipe,
+        opsd_coef=opsd_coef,
+    )
+
+    if has_valid and recipe != "none" and teacher_log_probs is not None:
+        raw_distill_loss = agg_loss(
+            loss_mat=raw_per_token_loss,
+            loss_mask=mask_f,
+            loss_agg_mode=loss_agg_mode,
+        ).item()
+    else:
+        raw_distill_loss = 0.0
+
+    # Exact float64 logit-space geometry:
+    #   dh_unit = (e_{y_t} - p_t)^T h_t = h_y - dot_q_h
+    #   v_norm2 = ||e_{y_t} - p_t||_2^2  (max-split cancellation-free)
+    s64 = student_log_probs.detach().double()
+    if exact_entropy is not None:
+        h64 = exact_entropy.detach().double()
+    elif entropy is not None:
+        h64 = entropy.detach().double()
+    else:
+        raise ValueError("Either exact_entropy or entropy must be provided.")
+    q_y64 = torch.exp(s64)
+    p_other64 = -torch.expm1(s64)
+    h_y64 = -q_y64 * (s64 + h64)
+    dh_unit = h_y64 - dot_q_h.detach().double()
+    v_norm2 = (p_other64 * p_other64 + (q_norm2.detach().double() - q_y64 * q_y64)).clamp_min(0.0)
+    h_norm2_64 = h_norm2.detach().double().clamp_min(0.0)
+
+    a = c_r * dh_unit
+    b = c_s * dh_unit
+    ab = a * b
+    c_sum = c_r + c_s
+    dot_sum = a + b
+
+    r_norm2 = (c_r * c_r) * v_norm2
+    s_norm2 = (c_s * c_s) * v_norm2
+    sum_norm2 = (c_sum * c_sum) * v_norm2
+
+    valid_h = h_norm2_64 > float(h_norm2_min)
+    denom = h_norm2_64 + float(eps)
+    zeros = torch.zeros_like(a)
+    ones = torch.ones_like(a)
+
+    k_t = ones
+    if projection_mode == "none":
+        proj_active = torch.zeros_like(valid_h)
+        c_eff = c_sum
+        gamma_eff = zeros
+        removed_norm2 = zeros
+        target_norm2 = sum_norm2
+        target_dot = dot_sum
+    elif projection_mode in ("code", "proj_opsd"):
+        proj_active = valid_h & (c_s != 0.0) & (b < 0.0)
+        gamma_eff = torch.where(proj_active, b / denom, zeros)
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = s_norm2
+        target_dot = b
+    elif projection_mode == "proj_grpo":
+        proj_active = valid_h & (c_r != 0.0) & (a < 0.0)
+        gamma_eff = torch.where(proj_active, a / denom, zeros)
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = r_norm2
+        target_dot = a
+    elif projection_mode == "proj_both":
+        proj_r = valid_h & (c_r != 0.0) & (a < 0.0)
+        proj_s = valid_h & (c_s != 0.0) & (b < 0.0)
+        gamma_r = torch.where(proj_r, a / denom, zeros)
+        gamma_s = torch.where(proj_s, b / denom, zeros)
+        proj_active = proj_r | proj_s
+        gamma_eff = gamma_r + gamma_s
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = sum_norm2
+        target_dot = dot_sum
+    elif projection_mode == "proj_sum":
+        proj_active = valid_h & (c_sum != 0.0) & (dot_sum < 0.0)
+        gamma_eff = torch.where(proj_active, dot_sum / denom, zeros)
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = sum_norm2
+        target_dot = dot_sum
+    elif projection_mode == "proj_opsd_both_drop":
+        proj_active = valid_h & (c_s != 0.0) & (a < 0.0) & (b < 0.0)
+        gamma_eff = torch.where(proj_active, b / denom, zeros)
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = s_norm2
+        target_dot = b
+    elif projection_mode == "proj_opsd_conflict":
+        proj_active = valid_h & (c_s != 0.0) & (a > 0.0) & (b < 0.0)
+        gamma_eff = torch.where(proj_active, b / denom, zeros)
+        c_eff = c_sum
+        removed_norm2 = (gamma_eff * gamma_eff) * h_norm2_64
+        target_norm2 = s_norm2
+        target_dot = b
+    elif projection_mode == "opsd_norm_match":
+        # Exact scale-invariant, cancellation-free norm match: ||k * s||^2 == ||P(s)||^2.
+        # Expanding ||s - (b / (h^2 + eps)) h||^2 / ||s||^2 cancels c_s^2 (including lambda^2)
+        # and avoids 1 - (1 - O(eps^2)) cancellation on near-collinear tokens:
+        #   k^2 = (max(0, h^2 - dh_unit^2 / v_norm2) * (h^2 + 2*eps) + eps^2) / (h^2 + eps)^2.
+        proj_active = valid_h & (c_s != 0.0) & (b < 0.0) & (v_norm2 > 1e-30)
+        if s_norm2_min > 0.0:
+            proj_active = proj_active & (s_norm2 > float(s_norm2_min))
+        safe_v_norm2 = torch.where(proj_active, v_norm2, ones)
+        safe_denom = torch.where(proj_active, denom, ones)
+        eps_f = float(eps)
+        perp_h2 = (h_norm2_64 - (dh_unit * dh_unit) / safe_v_norm2).clamp_min(0.0)
+        k_sq = (perp_h2 * (h_norm2_64 + 2.0 * eps_f) + eps_f * eps_f) / (safe_denom * safe_denom)
+        k_t = torch.where(proj_active, torch.sqrt(k_sq.clamp(min=0.0, max=1.0)), ones)
+        c_eff = c_r + k_t * c_s
+        gamma_eff = zeros
+        removed_norm2 = ((1.0 - k_t) * (1.0 - k_t)) * s_norm2
+        target_norm2 = s_norm2
+        target_dot = b
+    else:
+        raise ValueError(f"Unsupported dual-branch projection_mode: {projection_mode}")
+
+    if has_valid:
+        valid_tokens = mask_f.sum().clamp_min(1.0)
+        a_mean = (a * mask_f).sum() / valid_tokens
+        b_mean = (b * mask_f).sum() / valid_tokens
+        ab_mean = (ab * mask_f).sum() / valid_tokens
+        r_norm2_mean = (r_norm2 * mask_f).sum() / valid_tokens
+        s_norm2_mean = (s_norm2 * mask_f).sum() / valid_tokens
+        sum_norm2_mean = (sum_norm2 * mask_f).sum() / valid_tokens
+        removed_norm2_mean = (removed_norm2 * mask_f).sum() / valid_tokens
+
+        cr_abs_valid = c_r[mask_bool].abs()
+        cs_abs_valid = c_s[mask_bool].abs()
+        cr_p50 = torch.quantile(cr_abs_valid, 0.5).item()
+        cr_p90 = torch.quantile(cr_abs_valid, 0.9).item()
+        cs_p50 = torch.quantile(cs_abs_valid, 0.5).item()
+        cs_p90 = torch.quantile(cs_abs_valid, 0.9).item()
+
+        both_drop_frac = (((a < 0.0) & (b < 0.0)) & mask_bool).double().sum() / valid_tokens
+        grpo_rise_opsd_drop_frac = (((a > 0.0) & (b < 0.0)) & mask_bool).double().sum() / valid_tokens
+        grpo_drop_opsd_rise_frac = (((a < 0.0) & (b > 0.0)) & mask_bool).double().sum() / valid_tokens
+        both_rise_frac = (((a > 0.0) & (b > 0.0)) & mask_bool).double().sum() / valid_tokens
+        grpo_zero_opsd_drop_frac = (((a == 0.0) & (b < 0.0)) & mask_bool).double().sum() / valid_tokens
+
+        proj_skip_ratio = ((~valid_h) & mask_bool).double().sum() / valid_tokens
+        k_mean = (k_t * mask_f).sum() / valid_tokens
+
+        # Legacy CoDe summary diagnostics for backward compatibility with dashboards.
+        proj_tok_ratio = (proj_active & mask_bool).double().sum() / valid_tokens
+        total_target_energy = (target_norm2 * mask_f).sum()
+        if total_target_energy.item() > 1e-30:
+            removed_energy_ratio = ((removed_norm2 * mask_f).sum() / total_target_energy).item()
+            neg_target_dot = torch.clamp(target_dot, max=0.0)
+            raw_crush = torch.where(valid_h, (neg_target_dot * neg_target_dot) / denom, zeros)
+            raw_crush_ratio = ((raw_crush * mask_f).sum() / total_target_energy).item()
+            if projection_mode == "opsd_norm_match":
+                post_dot = k_t * target_dot
+            else:
+                post_dot = target_dot - gamma_eff * h_norm2_64
+            post_neg_dot = torch.clamp(post_dot, max=0.0)
+            post_crush = torch.where(valid_h, (post_neg_dot * post_neg_dot) / denom, zeros)
+            post_crush_ratio = ((post_crush * mask_f).sum() / total_target_energy).item()
+        else:
+            removed_energy_ratio = 0.0
+            raw_crush_ratio = 0.0
+            post_crush_ratio = 0.0
+        mean_entropy = (h64 * mask_f).sum() / valid_tokens
+
+        metrics = {
+            "actor/branch_a_mean": a_mean.item(),
+            "actor/branch_b_mean": b_mean.item(),
+            "actor/branch_ab_mean": ab_mean.item(),
+            "actor/branch_r_norm2_mean": r_norm2_mean.item(),
+            "actor/branch_s_norm2_mean": s_norm2_mean.item(),
+            "actor/branch_sum_norm2_mean": sum_norm2_mean.item(),
+            "actor/branch_removed_norm2_mean": removed_norm2_mean.item(),
+            "actor/branch_cr_p50": cr_p50,
+            "actor/branch_cr_p90": cr_p90,
+            "actor/branch_cs_p50": cs_p50,
+            "actor/branch_cs_p90": cs_p90,
+            "actor/branch_both_drop_frac": both_drop_frac.item(),
+            "actor/branch_grpo_rise_opsd_drop_frac": grpo_rise_opsd_drop_frac.item(),
+            "actor/branch_grpo_drop_opsd_rise_frac": grpo_drop_opsd_rise_frac.item(),
+            "actor/branch_both_rise_frac": both_rise_frac.item(),
+            "actor/branch_grpo_zero_opsd_drop_frac": grpo_zero_opsd_drop_frac.item(),
+            "actor/proj_skip_ratio": proj_skip_ratio.item(),
+            "actor/opsd_norm_match_k_mean": k_mean.item(),
+            "actor/code_proj_tok_ratio": proj_tok_ratio.item(),
+            "actor/code_removed_energy_ratio": removed_energy_ratio,
+            "actor/code_raw_crush_energy_ratio": raw_crush_ratio,
+            "actor/code_post_crush_energy_ratio": post_crush_ratio,
+            "actor/code_mean_entropy": mean_entropy.item(),
+        }
+    else:
+        metrics = {
+            "actor/branch_a_mean": 0.0,
+            "actor/branch_b_mean": 0.0,
+            "actor/branch_ab_mean": 0.0,
+            "actor/branch_r_norm2_mean": 0.0,
+            "actor/branch_s_norm2_mean": 0.0,
+            "actor/branch_sum_norm2_mean": 0.0,
+            "actor/branch_removed_norm2_mean": 0.0,
+            "actor/branch_cr_p50": 0.0,
+            "actor/branch_cr_p90": 0.0,
+            "actor/branch_cs_p50": 0.0,
+            "actor/branch_cs_p90": 0.0,
+            "actor/branch_both_drop_frac": 0.0,
+            "actor/branch_grpo_rise_opsd_drop_frac": 0.0,
+            "actor/branch_grpo_drop_opsd_rise_frac": 0.0,
+            "actor/branch_both_rise_frac": 0.0,
+            "actor/branch_grpo_zero_opsd_drop_frac": 0.0,
+            "actor/proj_skip_ratio": 0.0,
+            "actor/opsd_norm_match_k_mean": 1.0,
+            "actor/code_proj_tok_ratio": 0.0,
+            "actor/code_removed_energy_ratio": 0.0,
+            "actor/code_raw_crush_energy_ratio": 0.0,
+            "actor/code_post_crush_energy_ratio": 0.0,
+            "actor/code_mean_entropy": 0.0,
+        }
+
+    return c_eff, gamma_eff, raw_distill_loss, metrics
+
+
+@torch.no_grad()
+def compute_dual_branch_diagnostics(
+    student_log_probs: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    dot_q_h: torch.Tensor,
+    h_norm2: torch.Tensor,
+    q_norm2: torch.Tensor,
+    recipe: str = "none",
+    teacher_log_probs: torch.Tensor = None,
+    entropy: torch.Tensor = None,
+    exact_entropy: torch.Tensor = None,
+    cliprange: float = 0.2,
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+    clip_ratio_c: float = 3.0,
+    pg_loss_coef: float = 1.0,
+    loss_agg_mode: str = "token-mean",
+    eps: float = 1e-8,
+    h_norm2_min: float = 1e-12,
+    s_norm2_min: float = 0.0,
+    opsd_coef: float = None,
+):
+    """Compute Section 5 dual-branch diagnostics without modifying the loss graph."""
+    _, _, _, metrics = _compute_dual_branch_plan(
+        student_log_probs=student_log_probs,
+        entropy=entropy,
+        old_log_probs=old_log_probs,
+        advantages=advantages,
+        response_mask=response_mask,
+        dot_q_h=dot_q_h,
+        h_norm2=h_norm2,
+        q_norm2=q_norm2,
+        projection_mode="none",
+        recipe=recipe,
+        teacher_log_probs=teacher_log_probs,
+        exact_entropy=exact_entropy,
+        cliprange=cliprange,
+        cliprange_low=cliprange_low,
+        cliprange_high=cliprange_high,
+        clip_ratio_c=clip_ratio_c,
+        pg_loss_coef=pg_loss_coef,
+        loss_agg_mode=loss_agg_mode,
+        eps=eps,
+        h_norm2_min=h_norm2_min,
+        s_norm2_min=s_norm2_min,
+        opsd_coef=opsd_coef,
+    )
+    return metrics
+
+
+def compute_dual_branch_surrogate_loss(
+    student_log_probs: torch.Tensor,
+    entropy: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    advantages: torch.Tensor,
+    response_mask: torch.Tensor,
+    dot_q_h: torch.Tensor,
+    h_norm2: torch.Tensor,
+    q_norm2: torch.Tensor,
+    projection_mode: str = "proj_opsd",
+    recipe: str = "skillsd",
+    teacher_log_probs: torch.Tensor = None,
+    exact_entropy: torch.Tensor = None,
+    cliprange: float = 0.2,
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+    clip_ratio_c: float = 3.0,
+    pg_loss_coef: float = 1.0,
+    loss_agg_mode: str = "token-mean",
+    eps: float = 1e-8,
+    h_norm2_min: float = 1e-12,
+    s_norm2_min: float = 0.0,
+    opsd_coef: float = None,
+):
+    """Exact zero-extra-VRAM dual-branch entropy projection & norm-match surrogate.
+
+    Replaces ``pg_loss * pg_loss_coef + distillation_loss * lambda`` with the
+    exact scalar surrogate aggregated via ``agg_loss(..., loss_agg_mode)``:
+
+        surrogate_t = -sg(c_eff_t) * log_prob_t + sg(gamma_eff_t) * entropy_t
+
+    while leaving ``-entropy_loss * entropy_coeff + kl_loss * kl_loss_coef``
+    completely untouched in the caller.
+
+    Supported ``projection_mode`` values:
+      - ``none``:                r + s  (E01 / E03)
+      - ``code`` / ``proj_opsd``: r + P(s)  (E04)
+      - ``proj_grpo``:           P(r) + s  (E05 / E02 when recipe="none")
+      - ``proj_both``:           P(r) + P(s)  (E06)
+      - ``proj_sum``:            P(r + s)  (E07)
+      - ``proj_opsd_both_drop``: r + P(s) when (a < 0 and b < 0) else r + s  (E08)
+      - ``proj_opsd_conflict``:  r + P(s) when (a > 0 and b < 0) else r + s  (E09)
+      - ``opsd_norm_match``:     r + k * s (detached k, gamma_eff = 0)  (E10)
+    """
+    needs_entropy_grad = projection_mode not in ("none", "opsd_norm_match")
+    if needs_entropy_grad and entropy is None:
+        raise ValueError(f"entropy tensor is required for projection_mode={projection_mode!r}")
+
+    c_eff, gamma_eff, raw_distill_loss, metrics = _compute_dual_branch_plan(
+        student_log_probs=student_log_probs,
+        entropy=entropy,
+        old_log_probs=old_log_probs,
+        advantages=advantages,
+        response_mask=response_mask,
+        dot_q_h=dot_q_h,
+        h_norm2=h_norm2,
+        q_norm2=q_norm2,
+        projection_mode=projection_mode,
+        recipe=recipe,
+        teacher_log_probs=teacher_log_probs,
+        exact_entropy=exact_entropy,
+        cliprange=cliprange,
+        cliprange_low=cliprange_low,
+        cliprange_high=cliprange_high,
+        clip_ratio_c=clip_ratio_c,
+        pg_loss_coef=pg_loss_coef,
+        loss_agg_mode=loss_agg_mode,
+        eps=eps,
+        h_norm2_min=h_norm2_min,
+        s_norm2_min=s_norm2_min,
+        opsd_coef=opsd_coef,
+    )
+
+    out_dtype = torch.float64 if student_log_probs.dtype == torch.float64 else torch.float32
+    c_eff_out = c_eff.to(dtype=out_dtype)
+    if needs_entropy_grad:
+        gamma_eff_out = gamma_eff.to(dtype=out_dtype)
+        surrogate_per_token = -c_eff_out * student_log_probs.to(dtype=out_dtype) + gamma_eff_out * entropy.to(dtype=out_dtype)
+    else:
+        surrogate_per_token = -c_eff_out * student_log_probs.to(dtype=out_dtype)
+
+    surrogate_loss = agg_loss(
+        loss_mat=surrogate_per_token,
+        loss_mask=response_mask.to(dtype=out_dtype),
+        loss_agg_mode=loss_agg_mode,
+    )
+    return surrogate_loss, raw_distill_loss, metrics
 
 
 def combine_cord_gradients(parameters, main_grads, auxiliary_grads):

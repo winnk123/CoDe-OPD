@@ -26,9 +26,15 @@ def parser():
         "--projection",
         choices=PROJECTION_MODES,
         default=None,
-        help="Optional override for distillation projection mode (none, cord, code, code_causal).",
+        help="Optional override for projection mode (" + ", ".join(PROJECTION_MODES) + ").",
     )
     p.add_argument("--code-eps", type=float, default=1e-8, help="Numerical stability epsilon for CoDe projection.")
+    p.add_argument(
+        "--code-h-norm2-min",
+        type=float,
+        default=1e-12,
+        help="Minimum ||h_t||^2 threshold below which per-token entropy projection is safely skipped.",
+    )
     p.add_argument("--code-causal-rho-tok", type=float, default=0.99, help="Within-turn discount for Causal-Group CoDe.")
     p.add_argument("--code-causal-rho-turn", type=float, default=0.9, help="Cross-turn discount for Causal-Group CoDe.")
     p.add_argument("--code-causal-adv-scale", type=float, default=0.5, help="Scale factor for standardized causal entropy adv.")
@@ -80,9 +86,9 @@ def plan(args, run_dir):
     recipe = spec["recipe"]
     projection_mode = args.projection or spec["projection_mode"]
     entropy_coeff = args.entropy_coeff if args.entropy_coeff is not None else spec.get("entropy_coeff", None)
-    rsi_enabled = bool(spec.get("rsi_enabled", False))
-    rsi_naive = bool(args.rsi_naive or spec.get("rsi_naive", False))
     training = args.mode == "train"
+    rsi_enabled = bool(spec.get("rsi_enabled", False)) and training
+    rsi_naive = bool(args.rsi_naive or spec.get("rsi_naive", False))
     steps = args.steps
     save_freq = args.save_freq if args.save_freq is not None else steps
     train_size = args.train_batch_size
@@ -110,6 +116,7 @@ def plan(args, run_dir):
         "+algorithm.cord.recipe": recipe,
         "+algorithm.cord.projection_mode": projection_mode,
         "+algorithm.cord.code_eps": args.code_eps,
+        "+algorithm.cord.h_norm2_min": args.code_h_norm2_min,
         "+algorithm.cord.code_causal_rho_tok": args.code_causal_rho_tok,
         "+algorithm.cord.code_causal_rho_turn": args.code_causal_rho_turn,
         "+algorithm.cord.code_causal_adv_scale": args.code_causal_adv_scale,

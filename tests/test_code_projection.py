@@ -234,10 +234,19 @@ def test_causal_group_loo_and_closed_loop_probes():
     adv, metrics = compute_causal_group_future_entropy_adv(
         entropys, mask, uids, traj_uids, turn_steps, normalize=False, adv_scale=1.0, adv_clip=10.0
     )
-    # At turn 0, continuing traj A must have strictly positive causal adv and early-stop traj B strictly negative!
-    assert adv[0, :3].mean().item() > 0.5, f"Expected positive adv for continuing traj A, got {adv[0, :3].mean().item()}"
-    assert adv[3, :3].mean().item() < -0.5, f"Expected negative adv for early-stop traj B, got {adv[3, :3].mean().item()}"
-    assert abs(adv[0, :3].mean().item() + adv[3, :3].mean().item()) < 1e-5  # symmetric 2-traj turn-mean LOO
+    # At turn 0, continuing traj A must have strictly positive causal adv and early-stop traj B strictly negative,
+    # AND exact symmetry holds at EVERY token t (zero positional bias)!
+    assert adv[0, 0].item() > 0.5, f"Expected positive adv for continuing traj A, got {adv[0, 0].item()}"
+    assert adv[3, 0].item() < -0.5, f"Expected negative adv for early-stop traj B, got {adv[3, 0].item()}"
+    assert torch.allclose(adv[0, :3], -adv[3, :3], atol=1e-6)  # exact per-token zero-positional-bias symmetry!
+    # Two identical trajectories must yield identically zero causal advantage at every token t.
+    ident_adv, _ = compute_causal_group_future_entropy_adv(
+        torch.tensor([[0.5, 0.8, 0.2], [0.5, 0.8, 0.2]]),
+        torch.ones(2, 3),
+        ["u0", "u0"], ["t0", "t1"], [0, 0],
+        normalize=False, adv_scale=1.0, adv_clip=10.0,
+    )
+    assert ident_adv.abs().max().item() < 1e-7, f"Expected zero bias for identical trajectories, got {ident_adv}"
 
     # Closed-loop probes
     responses = torch.tensor([

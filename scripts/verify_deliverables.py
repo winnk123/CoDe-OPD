@@ -45,12 +45,25 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
             ]
             if bad_nan:
                 errors.append(f"Non-finite metrics found (first 5): {bad_nan[:5]}")
-            if method in ("skillsd_code", "skillsd_code_local", "skillsd_code_causal", "ep_rsi") and train_rows:
+            if method in (
+                "skillsd_code",
+                "skillsd_code_local",
+                "skillsd_code_causal",
+                "skillsd_proj_opsd",
+                "skillsd_proj_grpo",
+                "skillsd_proj_both",
+                "skillsd_proj_sum",
+                "pure_grpo_proj",
+                "ep_rsi",
+            ) and train_rows:
                 max_post_crush = max(r.get("actor/code_post_crush_energy_ratio", 0.0) for r in train_rows)
                 if max_post_crush > 1e-4:
-                    errors.append(f"CoDe post_crush_energy_ratio too high: {max_post_crush}")
+                    errors.append(f"Projection post_crush_energy_ratio too high: {max_post_crush}")
                 if "actor/code_proj_tok_ratio" not in train_rows[-1]:
                     errors.append("Missing actor/code_proj_tok_ratio in metrics.jsonl")
+            if method == "skillsd_opsd_norm_match" and train_rows:
+                if "actor/opsd_norm_match_k_mean" not in train_rows[-1]:
+                    errors.append("Missing actor/opsd_norm_match_k_mean in metrics.jsonl")
             if method in ("skillsd_code_causal", "ep_rsi") and train_rows:
                 if "actor/code_causal_flux_neg_frac" not in train_rows[-1]:
                     errors.append("Missing actor/code_causal_flux_neg_frac in metrics.jsonl")
@@ -111,11 +124,19 @@ def main():
         "--method",
         choices=(
             "pure_grpo",
+            "pure_grpo_proj",
             "skillsd_base",
             "skillsd_cord",
             "skillsd_code",
             "skillsd_code_local",
             "skillsd_code_causal",
+            "skillsd_proj_opsd",
+            "skillsd_proj_grpo",
+            "skillsd_proj_both",
+            "skillsd_proj_sum",
+            "skillsd_proj_opsd_both_drop",
+            "skillsd_proj_opsd_conflict",
+            "skillsd_opsd_norm_match",
             "skillsd_ent_bonus",
             "ep_rsi",
             "rsi_naive",
