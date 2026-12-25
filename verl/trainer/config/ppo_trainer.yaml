@@ -61,6 +61,16 @@ actor_rollout_ref:
     use_torch_compile: True # False to disable torch compile
     kl_loss_coef: 0.001 # for grpo
     kl_loss_type: low_var_kl # for grpo
+    pg_loss_coef: 1.0 # 0.0 for pure OPSD / pure Cov-OPSD
+    cov_opsd_mode: "adaptive" # ["adaptive", "partial", "fixed"]
+    cov_opsd_tau: 2.5
+    cov_opsd_partial_beta: 0.5
+    cov_opsd_rl_eps: 1e-6
+    cov_opsd_dec_coef: 0.05
+    cov_opsd_other_coef: 0.001
+    cov_opsd_top_k: 64
+    cov_opsd_max_dec: 8
+    cov_opsd_task_type: "auto" # ["auto", "webshop", "alfworld", "search"]
     ppo_epochs: 1
     shuffle: False
     ulysses_sequence_parallel_size: 1 # sp size

@@ -58,22 +58,29 @@ class CORDTaskRunner:
 
         OmegaConf.resolve(config)
 
-        from verl.trainer.ppo.cord_utils import VALID_PROJECTION_MODES
+        from verl.trainer.ppo.cord_utils import CORD_RECIPES, VALID_PROJECTION_MODES
+        from verl.trainer.ppo.rlsd_utils import VALID_TEACHER_SKILL_MODES
 
         cord_cfg = config.algorithm.cord
         recipe = cord_cfg.recipe
         projection_mode = cord_cfg.get("projection_mode", "cord")
+        teacher_skill_mode = str(cord_cfg.get("teacher_skill_mode", "matched"))
         code_eps = float(cord_cfg.get("code_eps", 1e-8))
         h_norm2_min = float(cord_cfg.get("h_norm2_min", 1e-12))
-        if recipe not in ("none", "skillsd", "sdar"):
-            raise ValueError("CORD recipe must be none, skillsd, or sdar")
+        if recipe not in CORD_RECIPES:
+            raise ValueError(f"CORD recipe must be one of {tuple(CORD_RECIPES.keys())}, got {recipe!r}")
         if projection_mode not in VALID_PROJECTION_MODES:
             raise ValueError(f"projection_mode must be one of {VALID_PROJECTION_MODES}, got {projection_mode}")
+        if teacher_skill_mode not in VALID_TEACHER_SKILL_MODES:
+            raise ValueError(
+                f"teacher_skill_mode must be one of {VALID_TEACHER_SKILL_MODES}, got {teacher_skill_mode!r}"
+            )
         use_cord_loss = recipe != "none"
         with open_dict(config):
             config.actor_rollout_ref.actor.use_cord_loss = use_cord_loss
             config.actor_rollout_ref.actor.cord_recipe = recipe
             config.actor_rollout_ref.actor.cord_projection_mode = projection_mode
+            config.actor_rollout_ref.actor.teacher_skill_mode = teacher_skill_mode
             config.actor_rollout_ref.actor.code_eps = code_eps
             config.actor_rollout_ref.actor.code_h_norm2_min = h_norm2_min
 
@@ -175,7 +182,11 @@ class CORDTaskRunner:
 
         from verl.trainer.ppo.rlsd_utils import SkillProvider
 
-        skill_provider = SkillProvider(skills_dir=cord_cfg.skills_dir, skill_all=False)
+        skill_provider = SkillProvider(
+            skills_dir=cord_cfg.skills_dir,
+            skill_all=False,
+            teacher_skill_mode=teacher_skill_mode,
+        )
         rsi_evolver = None
         rsi_snapshot_dir = None
         rsi_cfg = config.algorithm.get("rsi", None)
@@ -200,6 +211,7 @@ class CORDTaskRunner:
 
         print(
             f"Distillation recipe: {recipe} | projection_mode: {projection_mode} "
+            f"| teacher_skill_mode: {teacher_skill_mode} "
             f"| code_eps: {code_eps} | h_norm2_min: {h_norm2_min}"
         )
 

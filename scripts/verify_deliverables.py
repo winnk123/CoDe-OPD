@@ -67,6 +67,15 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
             if method in ("skillsd_code_causal", "ep_rsi") and train_rows:
                 if "actor/code_causal_flux_neg_frac" not in train_rows[-1]:
                     errors.append("Missing actor/code_causal_flux_neg_frac in metrics.jsonl")
+            if method in (
+                "cov_opsd_adaptive",
+                "cov_opsd_partial",
+                "cov_opsd_fixed",
+                "pure_cov_opsd",
+            ) and train_rows:
+                for req_key in ("actor/cov_opsd_alpha", "actor/cov_opsd_dec_count"):
+                    if req_key not in train_rows[-1]:
+                        errors.append(f"Missing {req_key} in metrics.jsonl")
             if method == "skillsd_cord" and train_rows:
                 if "actor/cord_cosine" not in train_rows[-1]:
                     errors.append("Missing actor/cord_cosine in metrics.jsonl")
@@ -125,7 +134,15 @@ def main():
         choices=(
             "pure_grpo",
             "pure_grpo_proj",
+            "pure_opsd",
             "skillsd_base",
+            "skillsd_shuffled",
+            "teacher_free_k1",
+            "teacher_free_randsign",
+            "cov_opsd_adaptive",
+            "cov_opsd_partial",
+            "cov_opsd_fixed",
+            "pure_cov_opsd",
             "skillsd_cord",
             "skillsd_code",
             "skillsd_code_local",

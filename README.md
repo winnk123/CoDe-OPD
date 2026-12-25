@@ -109,6 +109,58 @@ tail -f outputs/h200_stage_a_tp2_webshop_s0/skillsd_code_causal/runs/train-*/run
 
 ---
 
+## Conditional OPSD (`Cov-OPSD`, "Distill the Difference") — 2-Model Turnkey Launch
+
+`Cov-OPSD` applies decision-token conditional centering (`tau=2.5`) with **Scheme B Logit-Space RL-Gated Adaptive** blending (`cov_opsd_adaptive`), alongside Partial (`cov_opsd_partial`), Fixed (`cov_opsd_fixed`), Pure Cov-OPSD (`pure_cov_opsd`), and Pure OPSD (`pure_opsd`, `pg_loss_coef=0.0`) baselines.
+
+### Supported Cov-OPSD & Baseline Arms (`--method`)
+
+| Arm (`--method`) | GRPO (`pg_loss_coef`) | OPSD Mode | Centering (`cov_opsd_mode`) | Key Hyperparameters |
+|---|---|---|---|---|
+| `pure_grpo` | `1.0` | None (`recipe=none`) | N/A | Pure GRPO baseline |
+| `pure_opsd` | `0.0` | Vanilla `Skill-SD` | None (`projection_mode=none`) | Pure OPSD baseline (no GRPO PG loss) |
+| `skillsd_base` | `1.0` | Vanilla `Skill-SD` | None (`projection_mode=none`) | Vanilla GRPO + OPSD baseline |
+| `cov_opsd_adaptive` | `1.0` | `Skill-SD` + `cov_opsd` | `adaptive` (Scheme B logit-space RL gate) | `tau=2.5`, `dec_coef=0.05`, `other_coef=0.001`, `top_k=64`, `max_dec=8` |
+| `cov_opsd_partial` | `1.0` | `Skill-SD` + `cov_opsd` | `partial` (`alpha = 1 - beta`) | `tau=2.5`, `partial_beta=0.5` |
+| `cov_opsd_fixed` | `1.0` | `Skill-SD` + `cov_opsd` | `fixed` (`alpha = 0.0`) | `tau=2.5` |
+| `pure_cov_opsd` | `0.0` | `Skill-SD` + `cov_opsd` | `fixed` (`alpha = 0.0`) | Pure Conditional OPSD (`pg_loss_coef=0.0`) |
+
+### Two-Model Hardware & Task Profiles (`scripts/run_cov_opsd_h200.sh`)
+
+`scripts/run_cov_opsd_h200.sh` runs both **`Qwen/Qwen2.5-3B-Instruct`** and **`Qwen/Qwen2.5-7B-Instruct`** (overrideable via `MODELS_STR="..."`) into distinct per-model, per-task output directories (`outputs/h200_cov_opsd/<model-slug>_<task>_s<seed>/<arm>/`) with automatic model-size-aware hardware defaults:
+- **3B profile** (`num_key_value_heads=2`): `TP=2`, `MICRO_BS=4`, `LOGPROB_MICRO_BS=4`, `GPU_MEM_UTIL=0.60`, `PARAM_OFFLOAD=0`, `LR=1e-6`, `KL=0.01`
+- **7B profile** (`num_key_value_heads=4`): `TP=2` (or `TP_7B=4`), `MICRO_BS=2`, `LOGPROB_MICRO_BS=2`, `GPU_MEM_UTIL=0.55`, `PARAM_OFFLOAD=0` on 8×H200 (auto-`1` on ≤4 GPUs), `LR=1e-6`, `KL=0.01`
+- **Task configs**: `TASK=webshop` (`max_prompt_length=4096`, `env.max_steps=15`, `mini_batch=64`, `skills/webshop`) and `TASK=alfworld` (`max_prompt_length=2048`, `env.max_steps=50`, `mini_batch=256`, `skills/alfworld`)
+
+```bash
+# 1. Dry-run both models (3B & 7B) x all default arms without touching GPUs:
+DRY_RUN=1 bash scripts/run_cov_opsd_h200.sh
+
+# 2. Launch 2-model H200 suite on WebShop (default ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_adaptive cov_opsd_partial"):
+bash scripts/run_cov_opsd_h200.sh
+
+# 2b. Optional 2x4-GPU parallel mode on 8x H200 (runs arms in pairs on GPUs 0-3 & 4-7, TP=2, auto-offload for 7B):
+PARALLEL_2X4=1 bash scripts/run_cov_opsd_h200.sh
+
+# 2c. 2x8 H200 (16-GPU) multi-node launcher: dual_node (SPLIT_BY=model|task|arms, zero cross-node NCCL) or ray_16gpu:
+NODE_RANK=0 PARALLEL_2X4=1 bash scripts/run_cov_opsd_h200_2x8.sh   # Node 0: 3B on 8xH200 (2x4 parallel)
+NODE_RANK=1 PARALLEL_2X4=1 bash scripts/run_cov_opsd_h200_2x8.sh   # Node 1: 7B on 8xH200 (2x4 parallel)
+# Or split by task / arms, or run single 16-GPU Ray job:
+# SPLIT_BY=task NODE_RANK=0 bash scripts/run_cov_opsd_h200_2x8.sh  # Node 0: webshop | NODE_RANK=1: alfworld
+# MODE=ray_16gpu bash scripts/run_cov_opsd_h200_2x8.sh             # Single 16-GPU job (trainer.nnodes=2, gpus=8)
+
+# 3. Launch 2-model H200 suite on ALFWorld:
+TASK=alfworld bash scripts/run_cov_opsd_h200.sh
+
+# 4. Single-arm CLI dry-run via cord.launch:
+python3 -m cord.launch train --task webshop --method cov_opsd_adaptive --model Qwen/Qwen2.5-7B-Instruct --micro-batch-size 2 --dry-run
+
+# 5. Fast 4x RTX 4090D smoke test (GPUs 0-3 only, 2 steps per arm):
+bash scripts/smoke_test_cov_opsd_4090.sh
+```
+
+---
+
 ## Experimental Design & Supported Arms (WebShop)
 
 All OPSD arms share the exact same environment (`WebShop`), base model (`Qwen/Qwen2.5-3B-Instruct`), GRPO objective, and sampled-token `Skill-SD` ($k_3$, $\lambda = 0.001$) teacher supervision:

@@ -631,7 +631,7 @@ class RayPPOTrainer:
         passes = []
         per_key = defaultdict(list)
         for rep in range(repeat_n):
-            metrics = self._validate_once()
+            metrics = self._validate_once(pass_idx=rep + 1)
             if not metrics:
                 raise RuntimeError(f"Validation pass {rep + 1} returned no metrics")
             clean_metrics = {}
@@ -677,11 +677,85 @@ class RayPPOTrainer:
                     os.unlink(temporary)
         return averaged
 
-    def _validate_once(self):
+    def _dump_val_traces(self, batches: list, pass_idx: int) -> None:
+        """Save grouped episode-level validation traces to evaluation_output_dir/traces/*.jsonl."""
+        if not self.config.trainer.get("save_val_traces", True):
+            return
+        output_dir = self.config.trainer.get("evaluation_output_dir")
+        if not output_dir:
+            output_dir = os.path.join(self.config.trainer.default_local_dir, "evaluation")
+        traces_dir = os.path.join(output_dir, "traces")
+        os.makedirs(traces_dir, exist_ok=True)
+
+        episodes = {}
+        ep_order = []
+        for test_batch in batches:
+            input_ids = test_batch.batch["input_ids"].detach().cpu()
+            attention_mask = test_batch.batch["attention_mask"].detach().cpu()
+            responses = test_batch.batch["responses"].detach().cpu()
+            n_rows = input_ids.size(0)
+            resp_len = responses.size(1)
+            prompt_len = input_ids.size(1) - resp_len
+
+            ntb = test_batch.non_tensor_batch
+            traj_uids = ntb.get("traj_uid", np.arange(n_rows))
+            turn_steps = ntb.get("turn_step", np.zeros(n_rows, dtype=np.int64))
+            data_sources = ntb.get("data_source", ["unknown"] * n_rows)
+            gamefiles = ntb.get("gamefile", [None] * n_rows)
+            ep_rewards = ntb.get("episode_rewards", np.zeros(n_rows, dtype=np.float32))
+            ep_lengths = ntb.get("episode_lengths", np.zeros(n_rows, dtype=np.int64))
+            tool_callings = ntb.get("tool_callings", np.zeros(n_rows, dtype=np.int64))
+            is_valids = ntb.get("is_action_valid", np.ones(n_rows, dtype=bool))
+            step_rewards = ntb.get("rewards", np.zeros(n_rows, dtype=np.float32))
+
+            for i in range(n_rows):
+                tuid = str(traj_uids[i])
+                if tuid not in episodes:
+                    gf = gamefiles[i]
+                    episodes[tuid] = {
+                        "global_step": int(self.global_steps),
+                        "pass_idx": int(pass_idx),
+                        "traj_uid": tuid,
+                        "data_source": str(data_sources[i]),
+                        "gamefile": None if gf is None else str(gf),
+                        "episode_reward": float(np.asarray(ep_rewards[i]).item()),
+                        "episode_length": int(np.asarray(ep_lengths[i]).item()),
+                        "tool_callings": int(np.asarray(tool_callings[i]).item()),
+                        "turns": [],
+                    }
+                    ep_order.append(tuid)
+
+                p_mask = attention_mask[i, :prompt_len].bool()
+                r_mask = attention_mask[i, prompt_len:].bool()
+                p_text = self.tokenizer.decode(input_ids[i, :prompt_len][p_mask], skip_special_tokens=True)
+                r_text = self.tokenizer.decode(responses[i][r_mask], skip_special_tokens=True)
+                episodes[tuid]["turns"].append({
+                    "turn_step": int(np.asarray(turn_steps[i]).item()),
+                    "is_action_valid": bool(np.asarray(is_valids[i]).item()),
+                    "step_reward": float(np.asarray(step_rewards[i]).item()),
+                    "response_text": r_text,
+                    "prompt_tail": p_text[-2500:],
+                })
+
+        out_path = os.path.join(traces_dir, f"val_step_{int(self.global_steps):04d}_pass_{int(pass_idx)}.jsonl")
+        descriptor, temporary = tempfile.mkstemp(prefix=".val-traces-", suffix=".jsonl", dir=traces_dir)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
+                for tuid in ep_order:
+                    ep = episodes[tuid]
+                    ep["turns"].sort(key=lambda x: x["turn_step"])
+                    fh.write(json.dumps(ep, ensure_ascii=False) + "\n")
+            os.replace(temporary, out_path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def _validate_once(self, pass_idx: int = 1):
         reward_tensor_lst = []
         data_source_lst = []
         tool_calling_list = []
         traj_uid_list = []
+        trace_batches = []
         success_rate_dict = {}
 
         for test_data in self.val_dataloader:
@@ -735,6 +809,8 @@ class RayPPOTrainer:
             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
             tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
             traj_uid_list.append(test_output_gen_batch.non_tensor_batch['traj_uid'])
+            if self.config.trainer.get("save_val_traces", True):
+                trace_batches.append(test_batch)
             # success rate
             for k in test_batch.non_tensor_batch.keys():
                 if 'success_rate' in k:
@@ -783,6 +859,12 @@ class RayPPOTrainer:
 
         for k, v in success_rate.items():
             metric_dict[f'val/{k}'] = v
+
+        if trace_batches:
+            try:
+                self._dump_val_traces(trace_batches, pass_idx=pass_idx)
+            except Exception as exc:
+                print(f"Warning: failed to dump validation traces at step {self.global_steps}: {exc}", flush=True)
 
         return metric_dict
 

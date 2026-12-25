@@ -8,10 +8,29 @@ from verl.trainer.ppo.core_algos import agg_loss
 
 # The coefficient multiplies the auxiliary loss before gradient accumulation.
 CORD_RECIPES = {
-    "none": {"coefficient": 0.0, "estimator": "none", "gate_beta": 0.0},
-    "skillsd": {"coefficient": 0.001, "estimator": "k3", "gate_beta": 0.0},
-    "sdar": {"coefficient": 0.01, "estimator": "k1", "gate_beta": 5.0},
+    "none": {"coefficient": 0.0, "estimator": "none", "gate_beta": 0.0, "requires_teacher": False},
+    "skillsd": {"coefficient": 0.001, "estimator": "k3", "gate_beta": 0.0, "requires_teacher": True},
+    "sdar": {"coefficient": 0.01, "estimator": "k1", "gate_beta": 5.0, "requires_teacher": True},
+    "teacher_free_k1": {
+        "coefficient": 0.001,
+        "estimator": "teacher_free_k1",
+        "gate_beta": 0.0,
+        "requires_teacher": False,
+    },
+    "teacher_free_randsign": {
+        "coefficient": 0.001,
+        "estimator": "teacher_free_randsign",
+        "gate_beta": 0.0,
+        "requires_teacher": False,
+    },
 }
+
+
+def recipe_requires_teacher(recipe: str) -> bool:
+    """Return True if the distillation recipe depends on teacher_log_probs."""
+    if recipe not in CORD_RECIPES:
+        raise ValueError(f"Unknown CORD recipe: {recipe}")
+    return bool(CORD_RECIPES[recipe].get("requires_teacher", recipe != "none"))
 
 DUAL_BRANCH_PROJECTION_MODES = (
     "proj_opsd",
@@ -28,36 +47,78 @@ VALID_PROJECTION_MODES = (
     "cord",
     "code",
     "code_causal",
+    "cov_opsd",
     *DUAL_BRANCH_PROJECTION_MODES,
 )
+
+VALID_COV_OPSD_MODES = ("adaptive", "partial", "fixed")
 
 
 def compute_cord_loss(
     student_log_probs: torch.Tensor,
-    teacher_log_probs: torch.Tensor,
-    old_log_probs: torch.Tensor,
-    response_mask: torch.Tensor,
-    recipe: str,
+    teacher_log_probs: torch.Tensor = None,
+    old_log_probs: torch.Tensor = None,
+    response_mask: torch.Tensor = None,
+    recipe: str = "skillsd",
     loss_agg_mode: str = "token-mean",
+    randsign_xi: torch.Tensor = None,
+    randsign_generator: torch.Generator = None,
 ) -> torch.Tensor:
-    """Compute the selected base method's distillation loss.
+    """Compute the selected base method's auxiliary distillation/perturbation loss.
 
-    Skill-SD uses an importance-weighted k3 term with an importance-ratio cap
-    of 2. SDAR uses the teacher/student log-probability gap with a detached
-    confidence gate. Teacher and rollout probabilities are always detached.
+    - ``skillsd``: importance-weighted k3 term with importance-ratio cap 2.
+    - ``sdar``: teacher/student log-probability gap with detached confidence gate.
+    - ``teacher_free_k1``: CORD Appendix B.2 unweighted k1 (``L_t = -student_log_probs``),
+      100% invariant to ``teacher_log_probs``.
+    - ``teacher_free_randsign``: zero-mean unit-magnitude random-sign perturbation
+      (``L_t = -xi_t * student_log_probs``, ``xi_t in {-1, +1}`` i.i.d. per token),
+      100% invariant to ``teacher_log_probs``.
+    Teacher and rollout probabilities are always detached.
     """
     if recipe not in CORD_RECIPES:
         raise ValueError(f"Unknown CORD recipe: {recipe}")
+    if recipe == "none":
+        per_token_loss = torch.zeros_like(student_log_probs)
+        return agg_loss(loss_mat=per_token_loss, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+
+    if recipe == "teacher_free_k1":
+        per_token_loss = -student_log_probs
+        return agg_loss(loss_mat=per_token_loss, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+
+    if recipe == "teacher_free_randsign":
+        if randsign_xi is None:
+            xi = (
+                torch.randint(
+                    0,
+                    2,
+                    student_log_probs.shape,
+                    device=student_log_probs.device,
+                    generator=randsign_generator,
+                ).to(dtype=student_log_probs.dtype)
+                * 2.0
+                - 1.0
+            )
+        else:
+            xi = randsign_xi.detach().to(device=student_log_probs.device, dtype=student_log_probs.dtype)
+        per_token_loss = -xi * student_log_probs
+        return agg_loss(loss_mat=per_token_loss, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
+
+    if teacher_log_probs is None:
+        raise ValueError(f"teacher_log_probs is required for recipe={recipe!r}")
     teacher_log_probs = teacher_log_probs.detach()
-    old_log_probs = old_log_probs.detach()
     ell = student_log_probs - teacher_log_probs
     if recipe == "skillsd":
+        if old_log_probs is None:
+            raise ValueError("old_log_probs is required for recipe='skillsd'")
+        old_log_probs = old_log_probs.detach()
         base = torch.exp((-ell).clamp(max=20.0)) - 1.0 + ell
         ratio = torch.exp((student_log_probs - old_log_probs).clamp(max=10.0)).clamp(max=2.0)
         per_token_loss = ratio * base
-    else:
+    elif recipe == "sdar":
         gate = torch.sigmoid(5.0 * (teacher_log_probs - student_log_probs)).detach()
         per_token_loss = -ell * gate
+    else:
+        raise ValueError(f"Unsupported CORD recipe in compute_cord_loss: {recipe!r}")
     return agg_loss(loss_mat=per_token_loss, loss_mask=response_mask, loss_agg_mode=loss_agg_mode)
 
 
@@ -425,10 +486,12 @@ def compute_code_distillation_loss(
             dratio_ds = torch.where(raw_ratio < 2.0, raw_ratio, torch.zeros_like(raw_ratio))
             raw_per_token_loss = ratio * base
             c_t = -(dratio_ds * base + ratio * dbase_ds)
-        else:
+        elif recipe == "sdar":
             gate = torch.sigmoid(5.0 * (t_det - s_det))
             raw_per_token_loss = -ell * gate
             c_t = gate
+        else:
+            raise ValueError(f"Unsupported recipe for compute_code_distillation_loss: {recipe!r}")
 
         raw_distill_loss = agg_loss(
             loss_mat=raw_per_token_loss, loss_mask=mask_f, loss_agg_mode=loss_agg_mode
@@ -570,13 +633,15 @@ def compute_opsd_ascent_coeff(
     old_log_probs: torch.Tensor,
     recipe: str,
     opsd_coef: float = None,
+    randsign_xi: torch.Tensor = None,
 ):
     """Compute exact per-token OPSD ascent coefficient c_{s,t} and raw loss.
 
     Matches ``compute_cord_loss`` for ``none``, ``skillsd`` (importance-weighted
-    k3 with ratio cap 2 and ``-ell`` cap 20), and ``sdar`` (detached sigmoid
-    gate), scaled by ``lambda = CORD_RECIPES[recipe]["coefficient"]`` (or
-    ``opsd_coef`` if explicitly provided):
+    k3 with ratio cap 2 and ``-ell`` cap 20), ``sdar`` (detached sigmoid gate),
+    ``teacher_free_k1`` (``L_t = -s_t``, ``c_s = lambda``), and
+    ``teacher_free_randsign`` (``L_t = -xi_t * s_t``, ``c_s = lambda * xi_t``),
+    scaled by ``lambda = CORD_RECIPES[recipe]["coefficient"]`` (or ``opsd_coef``):
 
         s_t = -d(lambda * L_OPSD_t) / dz_t = c_{s,t} * (e_{y_t} - p_t).
 
@@ -586,12 +651,31 @@ def compute_opsd_ascent_coeff(
     if recipe not in CORD_RECIPES:
         raise ValueError(f"Unknown CORD recipe: {recipe}")
     coeff = float(CORD_RECIPES[recipe]["coefficient"] if opsd_coef is None else opsd_coef)
-    if recipe == "none" or coeff == 0.0 or teacher_log_probs is None:
+    if recipe == "none" or coeff == 0.0 or (recipe_requires_teacher(recipe) and teacher_log_probs is None):
         zeros = torch.zeros_like(student_log_probs, dtype=torch.float64)
         return zeros, zeros
 
     work_dtype = torch.float64 if student_log_probs.dtype == torch.float64 else torch.float32
     s_det = student_log_probs.detach().to(work_dtype)
+
+    if recipe == "teacher_free_k1":
+        raw_per_token_loss = -s_det
+        c_s_unscaled = torch.ones_like(s_det)
+        c_s = coeff * c_s_unscaled
+        return c_s.double(), raw_per_token_loss.double()
+
+    if recipe == "teacher_free_randsign":
+        if randsign_xi is None:
+            xi = (
+                torch.randint(0, 2, s_det.shape, device=s_det.device).to(dtype=work_dtype) * 2.0 - 1.0
+            )
+        else:
+            xi = randsign_xi.detach().to(device=s_det.device, dtype=work_dtype)
+        raw_per_token_loss = -xi * s_det
+        c_s_unscaled = xi
+        c_s = coeff * c_s_unscaled
+        return c_s.double(), raw_per_token_loss.double()
+
     t_det = teacher_log_probs.detach().to(work_dtype)
     o_det = old_log_probs.detach().to(work_dtype)
     ell = s_det - t_det
@@ -611,10 +695,12 @@ def compute_opsd_ascent_coeff(
         )
         raw_per_token_loss = ratio * base
         c_s_unscaled = -(dratio_ds * base + ratio * dbase_ds)
-    else:
+    elif recipe == "sdar":
         gate = torch.sigmoid(5.0 * (t_det - s_det))
         raw_per_token_loss = -ell * gate
         c_s_unscaled = gate
+    else:
+        raise ValueError(f"Unsupported recipe in compute_opsd_ascent_coeff: {recipe!r}")
 
     c_s = coeff * c_s_unscaled
     return c_s.double(), raw_per_token_loss.double()
@@ -644,6 +730,7 @@ def _compute_dual_branch_plan(
     h_norm2_min: float = 1e-12,
     s_norm2_min: float = 0.0,
     opsd_coef: float = None,
+    randsign_xi: torch.Tensor = None,
 ):
     """Compute detached dual-branch surrogate coefficients and Section 5 diagnostics."""
     allowed_modes = ("none", "code", *DUAL_BRANCH_PROJECTION_MODES)
@@ -672,9 +759,10 @@ def _compute_dual_branch_plan(
         old_log_probs=old_log_probs,
         recipe=recipe,
         opsd_coef=opsd_coef,
+        randsign_xi=randsign_xi,
     )
 
-    if has_valid and recipe != "none" and teacher_log_probs is not None:
+    if has_valid and recipe != "none" and (not recipe_requires_teacher(recipe) or teacher_log_probs is not None):
         raw_distill_loss = agg_loss(
             loss_mat=raw_per_token_loss,
             loss_mask=mask_f,
@@ -916,6 +1004,7 @@ def compute_dual_branch_diagnostics(
     h_norm2_min: float = 1e-12,
     s_norm2_min: float = 0.0,
     opsd_coef: float = None,
+    randsign_xi: torch.Tensor = None,
 ):
     """Compute Section 5 dual-branch diagnostics without modifying the loss graph."""
     _, _, _, metrics = _compute_dual_branch_plan(
@@ -941,6 +1030,7 @@ def compute_dual_branch_diagnostics(
         h_norm2_min=h_norm2_min,
         s_norm2_min=s_norm2_min,
         opsd_coef=opsd_coef,
+        randsign_xi=randsign_xi,
     )
     return metrics
 
@@ -968,6 +1058,7 @@ def compute_dual_branch_surrogate_loss(
     h_norm2_min: float = 1e-12,
     s_norm2_min: float = 0.0,
     opsd_coef: float = None,
+    randsign_xi: torch.Tensor = None,
 ):
     """Exact zero-extra-VRAM dual-branch entropy projection & norm-match surrogate.
 
@@ -1016,6 +1107,7 @@ def compute_dual_branch_surrogate_loss(
         h_norm2_min=h_norm2_min,
         s_norm2_min=s_norm2_min,
         opsd_coef=opsd_coef,
+        randsign_xi=randsign_xi,
     )
 
     out_dtype = torch.float64 if student_log_probs.dtype == torch.float64 else torch.float32
@@ -1083,3 +1175,589 @@ def combine_cord_gradients(parameters, main_grads, auxiliary_grads):
     metrics["actor/cord_projection_applied"] = float(applied)
     metrics["actor/cord_cosine"] = cosine.item()
     return metrics
+
+
+# ---------------------------------------------------------------------------
+# Conditional OPSD (Cov-OPSD, "Distill the Difference")
+# ---------------------------------------------------------------------------
+
+_TOKEN_PIECE_CACHE: dict[int, dict[int, str]] = {}
+_ACTION_HEAD_ID_CACHE: dict[tuple[int, str], tuple[int, ...]] = {}
+
+_ACTION_HEAD_STRINGS = {
+    "webshop": (
+        "search",
+        " search",
+        "click",
+        " click",
+        "buy",
+        " buy",
+        "back",
+        " back",
+        "next",
+        "prev",
+        "b0",
+        "B0",
+        "red",
+        "blue",
+        "black",
+        "white",
+        "green",
+        "small",
+        "medium",
+        "large",
+    ),
+    "alfworld": (
+        "go",
+        " go",
+        "take",
+        " take",
+        "open",
+        " open",
+        "put",
+        " put",
+        "move",
+        " move",
+        "use",
+        " use",
+        "heat",
+        " heat",
+        "clean",
+        " clean",
+        "cool",
+        " cool",
+        "close",
+        " close",
+        "examine",
+        " examine",
+        "look",
+        " look",
+        "inventory",
+        " inventory",
+        "toggle",
+        " toggle",
+    ),
+    "search": (
+        "search",
+        " search",
+        "answer",
+        " answer",
+        "<search",
+        "<answer",
+        "<search>",
+        "<answer>",
+    ),
+}
+
+
+def _decode_token_piece(tokenizer, token_id: int) -> str:
+    """Cached single-token decode handling BPE whitespace/newline prefixes."""
+    cache_key = id(tokenizer)
+    tok_cache = _TOKEN_PIECE_CACHE.get(cache_key)
+    if tok_cache is None:
+        if len(_TOKEN_PIECE_CACHE) > 32:
+            _TOKEN_PIECE_CACHE.clear()
+        tok_cache = {}
+        _TOKEN_PIECE_CACHE[cache_key] = tok_cache
+    piece = tok_cache.get(token_id)
+    if piece is None:
+        piece = tokenizer.decode([token_id], skip_special_tokens=False)
+        tok_cache[token_id] = piece
+    return piece
+
+
+def get_action_head_token_ids(tokenizer, task_type: str) -> tuple[int, ...]:
+    """Return deduplicated first-token IDs for task-specific action heads."""
+    task_key = str(task_type).lower().strip()
+    if task_key not in _ACTION_HEAD_STRINGS:
+        raise ValueError(f"Unsupported Cov-OPSD task_type: {task_type!r}")
+    cache_key = (id(tokenizer), task_key)
+    cached = _ACTION_HEAD_ID_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    if len(_ACTION_HEAD_ID_CACHE) > 64:
+        _ACTION_HEAD_ID_CACHE.clear()
+
+    seen = set()
+    ids = []
+    for text in _ACTION_HEAD_STRINGS[task_key]:
+        encoded = tokenizer.encode(text, add_special_tokens=False)
+        if encoded:
+            tid = int(encoded[0])
+            if tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+    result = tuple(ids)
+    _ACTION_HEAD_ID_CACHE[cache_key] = result
+    return result
+
+
+@torch.no_grad()
+def build_decision_mask(
+    responses: torch.Tensor,
+    response_mask: torch.Tensor,
+    tokenizer,
+    task_type: str,
+) -> torch.Tensor:
+    """Deterministically detect decision-token positions and group IDs.
+
+    Returns a ``(B, L)`` ``torch.long`` tensor on ``responses.device`` with:
+      - ``0``: non-decision token (or masked-out token where ``response_mask <= 0``)
+      - ``webshop``:
+          - ``1`` (``action_head``): first token right after ``<action>`` (e.g. ``search`` / ``click``)
+          - ``2`` (``click_target``): first token right after ``click[`` (e.g. ``buy`` / ``back`` / option)
+      - ``alfworld``:
+          - ``1`` (``action_head``): first token right after ``<action>`` (e.g. ``go`` / ``take`` / ``open`` / ...)
+      - ``search``:
+          - ``1`` (``search_or_answer``): first token right after ``</think>\\n<`` (e.g. ``search`` / ``answer``)
+
+    Strictly intersects with ``response_mask > 0`` and handles BPE tokenization
+    variants (e.g. merged ``\\n<``, ``click[``, ``<search``, whitespace tokens)
+    via cached single-token character-span alignment.
+    """
+    import bisect
+    import re
+
+    task_key = str(task_type).lower().strip()
+    if task_key not in ("webshop", "alfworld", "search"):
+        raise ValueError(f"Unsupported Cov-OPSD task_type: {task_type!r}. Expected 'webshop', 'alfworld', or 'search'.")
+
+    if responses.dim() != 2 or response_mask.shape != responses.shape:
+        raise ValueError(
+            f"responses and response_mask must be matching 2D tensors, got {responses.shape} and {response_mask.shape}"
+        )
+
+    bsz, seq_len = responses.shape
+    out_mask = torch.zeros((bsz, seq_len), dtype=torch.long)
+    resp_cpu = responses.detach().cpu().tolist()
+    mask_cpu = (response_mask.detach().cpu() > 0).tolist()
+
+    think_re = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+    action_re = re.compile(r"<action>\s*", re.IGNORECASE)
+    click_re = re.compile(r"click\[\s*", re.IGNORECASE)
+    search_re = re.compile(r"</think>\s*<\s*", re.IGNORECASE)
+
+    for b in range(bsz):
+        row_ids = resp_cpu[b]
+        row_valid = mask_cpu[b]
+
+        # Build character-span map over valid response tokens; insert NUL sentinel
+        # across response_mask==0 gaps to prevent cross-turn false matches.
+        pieces = []
+        char_ends = []
+        token_positions = []
+        cursor = 0
+        prev_t = -2
+        for t in range(seq_len):
+            if not row_valid[t]:
+                continue
+            if prev_t >= 0 and t != prev_t + 1:
+                pieces.append("\x00")
+                cursor += 1
+                char_ends.append(cursor)
+                token_positions.append(-1)
+            piece = _decode_token_piece(tokenizer, int(row_ids[t]))
+            if piece:
+                pieces.append(piece)
+                cursor += len(piece)
+                char_ends.append(cursor)
+                token_positions.append(t)
+            prev_t = t
+
+        if not pieces:
+            continue
+
+        full_text = "".join(pieces)
+
+        def _pos_to_token_idx(char_pos: int) -> int:
+            if char_pos >= cursor:
+                return -1
+            idx = bisect.bisect_right(char_ends, char_pos)
+            while idx < len(token_positions) and token_positions[idx] < 0:
+                idx += 1
+            if idx >= len(token_positions):
+                return -1
+            return token_positions[idx]
+
+        if task_key in ("webshop", "alfworld"):
+            # Mask out closed <think>...</think> spans with spaces (length-preserving)
+            # so mentions of <action> or click[ inside thoughts do not trigger false positives.
+            search_text = think_re.sub(lambda m: " " * (m.end() - m.start()), full_text)
+            for m in action_re.finditer(search_text):
+                t_idx = _pos_to_token_idx(m.end())
+                if t_idx >= 0 and row_valid[t_idx]:
+                    out_mask[b, t_idx] = 1
+            if task_key == "webshop":
+                for m in click_re.finditer(search_text):
+                    t_idx = _pos_to_token_idx(m.end())
+                    if t_idx >= 0 and row_valid[t_idx] and out_mask[b, t_idx] == 0:
+                        out_mask[b, t_idx] = 2
+        else:  # search
+            for m in search_re.finditer(full_text):
+                t_idx = _pos_to_token_idx(m.end())
+                if t_idx >= 0 and row_valid[t_idx]:
+                    out_mask[b, t_idx] = 1
+
+    return out_mask.to(device=responses.device)
+
+
+@torch.no_grad()
+def pack_decision_positions(
+    decision_mask: torch.Tensor,
+    max_dec_per_traj: int = 8,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack variable decision positions per row into fixed-shape ``(B, max_dec)`` tensors.
+
+    Every returned tensor has leading dimension ``B`` so it is 100% compatible with
+    ``DataProto.chunk``, ``pad_dataproto_to_divisor``, and FSDP micro-batching.
+    """
+    if decision_mask.dim() != 2:
+        raise ValueError(f"decision_mask must be 2D (B, L), got shape {decision_mask.shape}")
+    if max_dec_per_traj <= 0:
+        raise ValueError(f"max_dec_per_traj must be positive, got {max_dec_per_traj}")
+
+    bsz = decision_mask.size(0)
+    device = decision_mask.device
+    dec_positions = torch.zeros((bsz, max_dec_per_traj), device=device, dtype=torch.long)
+    dec_group_ids = torch.zeros((bsz, max_dec_per_traj), device=device, dtype=torch.long)
+    dec_valid_mask = torch.zeros((bsz, max_dec_per_traj), device=device, dtype=torch.bool)
+
+    mask_cpu = decision_mask.detach().cpu()
+    for b in range(bsz):
+        nz = torch.nonzero(mask_cpu[b] > 0, as_tuple=False).squeeze(-1)
+        n = min(int(nz.numel()), max_dec_per_traj)
+        if n > 0:
+            pos = nz[:n].to(device=device, dtype=torch.long)
+            dec_positions[b, :n] = pos
+            dec_group_ids[b, :n] = decision_mask[b, pos].long()
+            dec_valid_mask[b, :n] = True
+
+    return dec_positions, dec_group_ids, dec_valid_mask
+
+
+@torch.no_grad()
+def pack_teacher_dec_logits(
+    dec_logits: torch.Tensor,
+    responses: torch.Tensor,
+    dec_positions: torch.Tensor,
+    dec_valid_mask: torch.Tensor,
+    action_head_ids=(),
+    top_k: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack compact teacher candidate token IDs & logits ``(B, M, K)`` at decision tokens.
+
+    For each valid decision position, guarantees inclusion of:
+      1) the sampled response token ``responses[b, pos]``,
+      2) fixed task ``action_head_ids``,
+      3) highest-logit remaining teacher tokens up to ``K = min(top_k, vocab_size)``,
+    with strictly unique token IDs per position.
+    """
+    bsz, max_dec = dec_positions.shape
+    device = dec_positions.device
+    vocab_size = int(dec_logits.size(-1))
+    k_eff = min(int(top_k), vocab_size)
+    if k_eff <= 0:
+        raise ValueError(f"top_k must be positive, got top_k={top_k}, vocab_size={vocab_size}")
+
+    out_ids = torch.zeros((bsz, max_dec, k_eff), device=device, dtype=torch.long)
+    out_logits = torch.zeros((bsz, max_dec, k_eff), device=device, dtype=torch.float32)
+
+    b_idx, m_idx = torch.nonzero(dec_valid_mask, as_tuple=True)
+    n_valid = int(b_idx.numel())
+    if n_valid == 0:
+        return out_ids, out_logits
+
+    if dec_logits.dim() != 2 or dec_logits.size(0) != n_valid:
+        raise ValueError(
+            f"dec_logits must have shape (N_valid={n_valid}, V), got {tuple(dec_logits.shape)}"
+        )
+
+    logits_f = dec_logits.detach().float()
+    sampled_ids = responses[b_idx, dec_positions[b_idx, m_idx]].to(device=logits_f.device, dtype=torch.long)
+    sampled_ids = sampled_ids.clamp(0, vocab_size - 1)
+
+    fixed_unique = [int(tid) for tid in dict.fromkeys(action_head_ids) if 0 <= int(tid) < vocab_size]
+    if len(fixed_unique) > max(0, k_eff - 1):
+        fixed_unique = fixed_unique[: max(0, k_eff - 1)]
+
+    scores = logits_f.clone()
+    if fixed_unique:
+        fixed_t = torch.tensor(fixed_unique, device=logits_f.device, dtype=torch.long)
+        scores[:, fixed_t] = 1e30
+    scores.scatter_(1, sampled_ids.unsqueeze(1), 2e30)
+
+    _, selected_ids = torch.topk(scores, k=k_eff, dim=-1, largest=True, sorted=True)
+    selected_logits = logits_f.gather(1, selected_ids)
+
+    out_ids[b_idx, m_idx] = selected_ids.to(device=device)
+    out_logits[b_idx, m_idx] = selected_logits.to(device=device)
+    return out_ids, out_logits
+
+
+def compute_conditional_opsd_loss(
+    student_dec_logits: torch.Tensor,
+    teacher_dec_logits: torch.Tensor,
+    dec_group_ids: torch.Tensor,
+    dec_valid_mask: torch.Tensor,
+    advantages: torch.Tensor,
+    old_log_probs: torch.Tensor,
+    student_log_probs: torch.Tensor,
+    responses: torch.Tensor,
+    dec_positions: torch.Tensor = None,
+    teacher_dec_ids: torch.Tensor = None,
+    cliprange: float = 0.2,
+    cliprange_low: float = None,
+    cliprange_high: float = None,
+    clip_ratio_c: float = 3.0,
+    tau: float = 2.5,
+    mode: str = "adaptive",
+    partial_beta: float = 0.5,
+    rl_eps: float = 1e-6,
+    vocab_size: int = None,
+    num_groups: int = 2,
+):
+    """Compute Conditional OPSD (Cov-OPSD, 'Distill the Difference') surrogate loss.
+
+    Supports three centering modes:
+      - ``adaptive`` (Scheme B, Logit-space RL-Gated Adaptive):
+          ``r_i = I_unclipped * w_i * A_i * (p_S_i(tau=1) - e_{a_i})`` averaged per group ``k``
+          across ranks -> ``r_k``; ``alpha_k = max(0, cos(delta_bar_k, r_k))`` if
+          ``||r_k||_2 >= rl_eps`` else ``0.0``.
+      - ``partial``: ``alpha_k = 1.0 - partial_beta``.
+      - ``fixed``:   ``alpha_k = 0.0`` (pure group-centered covariance distillation).
+
+    Temperature-calibrated residuals ``delta_i = p_S_i^tau - p_T_i^tau`` are centered
+    group-wise via FSDP-safe ``dist.all_reduce`` (unconditional across ranks so 0-count
+    ranks never deadlock or produce NaN):
+
+        delta_tilde_i = (delta_i - delta_bar_k) + alpha_k * delta_bar_k
+        L_cond = mean_i( sum_v sg(delta_tilde_{i,v}) * z_{S,i,v} ) * tau
+
+    Accepts ``student_dec_logits`` in either:
+      - flat full-vocab decision-only shape ``(N_valid, V)`` (used by ``dp_actor.py``),
+      - packed full-vocab shape ``(B, M, V)`` with compact ``teacher_dec_ids`` ``(B, M, K)``,
+      - compact/dense shape ``(B, M, K)`` matching ``teacher_dec_logits`` ``(B, M, K)``.
+
+    Returns ``(cond_loss, metrics_dict)``.
+    """
+    if mode not in VALID_COV_OPSD_MODES:
+        raise ValueError(f"Unknown Cov-OPSD mode: {mode!r}. Expected one of {VALID_COV_OPSD_MODES}.")
+    if tau <= 0.0:
+        raise ValueError(f"tau must be positive, got {tau}")
+
+    device = student_dec_logits.device
+    work_dtype = torch.float64 if student_dec_logits.dtype == torch.float64 else torch.float32
+    valid_mask = dec_valid_mask.bool() & (dec_group_ids > 0)
+    b_idx, m_idx = torch.nonzero(valid_mask, as_tuple=True)
+    n_local = int(b_idx.numel())
+
+    k_dim = int(teacher_dec_logits.size(-1))
+    is_flat_student = student_dec_logits.dim() == 2
+    if is_flat_student:
+        if student_dec_logits.size(0) != n_local:
+            raise ValueError(
+                f"Flat student_dec_logits has {student_dec_logits.size(0)} rows, expected N_valid={n_local}"
+            )
+        z_s_valid = student_dec_logits
+        v_student = int(student_dec_logits.size(-1))
+        full_vocab_mode = teacher_dec_ids is not None
+    elif student_dec_logits.dim() == 3:
+        z_s_valid = student_dec_logits[b_idx, m_idx]
+        v_student = int(student_dec_logits.size(-1))
+        full_vocab_mode = (teacher_dec_ids is not None) and (v_student != k_dim)
+    else:
+        raise ValueError(f"student_dec_logits must be 2D or 3D, got shape {tuple(student_dec_logits.shape)}")
+
+    if teacher_dec_ids is None:
+        if v_student != k_dim:
+            raise ValueError(
+                f"When teacher_dec_ids is None, student and teacher last dims must match: {v_student} vs {k_dim}"
+            )
+        reduce_dim = k_dim
+    elif vocab_size is not None:
+        reduce_dim = int(vocab_size)
+    elif full_vocab_mode:
+        reduce_dim = v_student
+    else:
+        max_id = int(teacher_dec_ids[b_idx, m_idx].max().item()) if n_local > 0 else 0
+        reduce_dim = max(max_id + 1, k_dim)
+
+    g_count = max(int(num_groups), 2)
+
+    with torch.no_grad():
+        group_delta_sum = torch.zeros((g_count, reduce_dim), device=device, dtype=work_dtype)
+        group_rl_sum = torch.zeros((g_count, reduce_dim), device=device, dtype=work_dtype)
+        group_counts = torch.zeros((g_count,), device=device, dtype=work_dtype)
+        total_delta_energy = torch.zeros((), device=device, dtype=work_dtype)
+
+        ids_valid = None
+        delta_sub = None
+        g_idx = None
+
+        if n_local > 0:
+            g_idx = (dec_group_ids[b_idx, m_idx] - 1).clamp(0, g_count - 1).long()
+            z_t_sub = teacher_dec_logits[b_idx, m_idx].detach().to(device=device, dtype=work_dtype)
+
+            if teacher_dec_ids is not None:
+                ids_valid = teacher_dec_ids[b_idx, m_idx].to(device=device, dtype=torch.long)
+                if full_vocab_mode:
+                    z_s_sub = z_s_valid.detach().to(dtype=work_dtype).gather(1, ids_valid)
+                else:
+                    z_s_sub = z_s_valid.detach().to(dtype=work_dtype)
+            else:
+                z_s_sub = z_s_valid.detach().to(dtype=work_dtype)
+
+            p_s_tau = F.softmax(z_s_sub / float(tau), dim=-1)
+            p_t_tau = F.softmax(z_t_sub / float(tau), dim=-1)
+            delta_sub = p_s_tau - p_t_tau
+            total_delta_energy = (delta_sub * delta_sub).sum()
+
+            group_counts.scatter_add_(0, g_idx, torch.ones(n_local, device=device, dtype=work_dtype))
+
+            # Gather RL quantities at decision positions
+            if dec_positions is not None:
+                pos_valid = dec_positions[b_idx, m_idx].long()
+                adv_dec = advantages[b_idx, pos_valid]
+                old_lp_dec = old_log_probs[b_idx, pos_valid]
+                stu_lp_dec = student_log_probs[b_idx, pos_valid]
+                act_dec = responses[b_idx, pos_valid].long()
+            else:
+                adv_dec = advantages[b_idx, m_idx]
+                old_lp_dec = old_log_probs[b_idx, m_idx]
+                stu_lp_dec = student_log_probs[b_idx, m_idx]
+                act_dec = responses[b_idx, m_idx].long()
+
+            # Exact PPO unclipped * w_i * A_i (unit pg_loss_coef for RL direction reference)
+            c_r_dec = compute_grpo_ascent_coeff(
+                old_log_prob=old_lp_dec,
+                log_prob=stu_lp_dec,
+                advantages=adv_dec,
+                cliprange=cliprange,
+                cliprange_low=cliprange_low,
+                cliprange_high=cliprange_high,
+                clip_ratio_c=clip_ratio_c,
+                pg_loss_coef=1.0,
+            ).to(device=device, dtype=work_dtype)
+
+            p_s_1 = F.softmax(z_s_sub, dim=-1)
+            if ids_valid is None:
+                in_range = (act_dec >= 0) & (act_dec < reduce_dim)
+                one_hot_a = F.one_hot(act_dec.clamp(0, reduce_dim - 1), num_classes=reduce_dim).to(dtype=work_dtype)
+                one_hot_a = one_hot_a * in_range.to(dtype=work_dtype).unsqueeze(-1)
+                has_action = in_range.to(dtype=work_dtype).unsqueeze(-1)
+            else:
+                one_hot_a = (ids_valid == act_dec.unsqueeze(-1)).to(dtype=work_dtype)
+                has_action = (one_hot_a.sum(dim=-1, keepdim=True) > 0.0).to(dtype=work_dtype)
+
+            # Loss-gradient convention matching delta = p_S^tau - p_T^tau:
+            #   dL_PG / dz_S = I_unclipped * w_i * A_i * (p_S(tau=1) - e_{a_i})
+            r_sub = (c_r_dec.unsqueeze(-1) * has_action) * (p_s_1 - one_hot_a)
+
+            for g in range(g_count):
+                mg = g_idx == g
+                if not mg.any():
+                    continue
+                if ids_valid is None:
+                    group_delta_sum[g] = delta_sub[mg].sum(dim=0)
+                    group_rl_sum[g] = r_sub[mg].sum(dim=0)
+                else:
+                    flat_ids = ids_valid[mg].reshape(-1)
+                    group_delta_sum[g].scatter_add_(0, flat_ids, delta_sub[mg].reshape(-1))
+                    group_rl_sum[g].scatter_add_(0, flat_ids, r_sub[mg].reshape(-1))
+
+        # Unconditional all_reduce across ranks prevents deadlock when some ranks have 0 decision tokens.
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(group_delta_sum, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(group_rl_sum, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(group_counts, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(total_delta_energy, op=torch.distributed.ReduceOp.SUM)
+
+        active_groups = group_counts > 0.0
+        safe_counts = group_counts.clamp_min(1.0)
+        delta_bar = torch.where(
+            active_groups.unsqueeze(-1),
+            group_delta_sum / safe_counts.unsqueeze(-1),
+            torch.zeros_like(group_delta_sum),
+        )
+        r_bar = torch.where(
+            active_groups.unsqueeze(-1),
+            group_rl_sum / safe_counts.unsqueeze(-1),
+            torch.zeros_like(group_rl_sum),
+        )
+
+        delta_bar_norm = torch.linalg.vector_norm(delta_bar, dim=-1)
+        r_bar_norm = torch.linalg.vector_norm(r_bar, dim=-1)
+        dot_dr = (delta_bar * r_bar).sum(dim=-1)
+
+        valid_cos = active_groups & (delta_bar_norm > 1e-12) & (r_bar_norm >= float(rl_eps))
+        cos_k = torch.where(
+            valid_cos,
+            dot_dr / (delta_bar_norm * r_bar_norm).clamp_min(1e-12),
+            torch.zeros_like(dot_dr),
+        )
+
+        if mode == "adaptive":
+            alpha_k = torch.where(valid_cos, torch.clamp(cos_k, min=0.0), torch.zeros_like(cos_k))
+        elif mode == "partial":
+            alpha_val = max(0.0, min(1.0, 1.0 - float(partial_beta)))
+            alpha_k = torch.where(active_groups, torch.full_like(cos_k, alpha_val), torch.zeros_like(cos_k))
+        else:  # fixed
+            alpha_k = torch.zeros_like(cos_k)
+
+        total_dec_count = group_counts.sum()
+        if total_dec_count.item() > 0.0:
+            mean_alpha = ((alpha_k * group_counts).sum() / total_dec_count).item()
+            mean_cos = ((cos_k * group_counts).sum() / total_dec_count).item()
+            shared_energy = (group_counts * (delta_bar_norm * delta_bar_norm)).sum()
+            shared_energy_ratio = (
+                (shared_energy / total_delta_energy.clamp_min(1e-12)).clamp(0.0, 1.0).item()
+                if total_delta_energy.item() > 1e-12
+                else 0.0
+            )
+        else:
+            mean_alpha = 0.0
+            mean_cos = 0.0
+            shared_energy_ratio = 0.0
+
+        delta_tilde = None
+        if n_local > 0:
+            if full_vocab_mode and ids_valid is not None:
+                # Full-vocab centered target: delta_i - (1 - alpha_k) * delta_bar_k
+                scale_bar = (1.0 - alpha_k[g_idx]).unsqueeze(-1)
+                delta_tilde = -scale_bar * delta_bar[g_idx]
+                delta_tilde.scatter_add_(1, ids_valid, delta_sub)
+                delta_tilde = delta_tilde.detach()
+            else:
+                if ids_valid is None:
+                    delta_bar_i = delta_bar[g_idx]
+                else:
+                    delta_bar_i = delta_bar[g_idx].gather(1, ids_valid)
+                alpha_i = alpha_k[g_idx].unsqueeze(-1)
+                delta_tilde = ((delta_sub - delta_bar_i) + alpha_i * delta_bar_i).detach()
+
+    if n_local == 0:
+        # Attached zero loss so backward() succeeds cleanly even if all other terms are 0.
+        zero_anchor = student_log_probs.to(dtype=work_dtype).sum()
+        if student_dec_logits.numel() > 0 and student_dec_logits.requires_grad:
+            zero_anchor = zero_anchor + student_dec_logits.to(dtype=work_dtype).sum()
+        cond_loss = 0.0 * zero_anchor
+    else:
+        per_dec_loss = (delta_tilde * z_s_valid.to(dtype=work_dtype)).sum(dim=-1)
+        world_size = (
+            torch.distributed.get_world_size()
+            if (torch.distributed.is_available() and torch.distributed.is_initialized())
+            else 1
+        )
+        # Normalize by global average decision count per rank so FSDP's across-rank
+        # gradient average equals the exact global mean over all N_global decision tokens.
+        denom = (total_dec_count / float(world_size)).clamp_min(1.0).to(device=device, dtype=work_dtype)
+        cond_loss = (per_dec_loss.sum() / denom) * float(tau)
+
+    metrics = {
+        "actor/cov_opsd_alpha": float(mean_alpha),
+        "actor/cov_opsd_cos_shared_rl": float(mean_cos),
+        "actor/cov_opsd_dec_count": float(total_dec_count.item()),
+        "actor/cov_opsd_shared_energy_ratio": float(shared_energy_ratio),
+    }
+    return cond_loss, metrics

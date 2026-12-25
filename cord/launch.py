@@ -28,6 +28,12 @@ def parser():
         default=None,
         help="Optional override for projection mode (" + ", ".join(PROJECTION_MODES) + ").",
     )
+    p.add_argument(
+        "--teacher-skill-mode",
+        choices=("matched", "shuffled"),
+        default=None,
+        help="Optional override for SkillProvider task-specific skill routing (matched or shuffled derangement).",
+    )
     p.add_argument("--code-eps", type=float, default=1e-8, help="Numerical stability epsilon for CoDe projection.")
     p.add_argument(
         "--code-h-norm2-min",
@@ -40,12 +46,38 @@ def parser():
     p.add_argument("--code-causal-adv-scale", type=float, default=0.5, help="Scale factor for standardized causal entropy adv.")
     p.add_argument("--code-causal-adv-clip", type=float, default=2.0, help="Clip bound for causal entropy adv.")
     p.add_argument("--entropy-coeff", type=float, default=None, help="Optional static entropy bonus coefficient.")
+    p.add_argument("--pg-loss-coef", type=float, default=None, help="Override GRPO policy gradient loss weight (0.0 for Pure OPSD).")
+    p.add_argument(
+        "--cov-opsd-mode",
+        choices=("adaptive", "partial", "fixed"),
+        default=None,
+        help="Conditional OPSD centering mode (adaptive, partial, or fixed).",
+    )
+    p.add_argument("--cov-opsd-tau", type=float, default=None, help="Conditional OPSD temperature calibration tau (default: 2.5).")
+    p.add_argument("--cov-opsd-partial-beta", type=float, default=None, help="Conditional OPSD partial centering beta (alpha = 1 - beta).")
+    p.add_argument("--cov-opsd-rl-eps", type=float, default=None, help="Zero-variance RL fallback threshold on ||r_k||_2.")
+    p.add_argument("--cov-opsd-dec-coef", type=float, default=None, help="Weight on conditional OPSD decision-token loss.")
+    p.add_argument("--cov-opsd-other-coef", type=float, default=None, help="Weight on non-decision-token OPSD loss.")
+    p.add_argument("--cov-opsd-top-k", type=int, default=None, help="Compact candidate vocab size K per decision position.")
+    p.add_argument("--cov-opsd-max-dec", type=int, default=None, help="Max decision positions tracked per trajectory row.")
+    p.add_argument(
+        "--cov-opsd-task-type",
+        choices=("auto", "webshop", "alfworld", "search"),
+        default=None,
+        help="Decision mask parser task type (default: auto).",
+    )
     p.add_argument("--seed", type=int, default=0, help="Random seed for data sampling and environment resets.")
+    p.add_argument("--lr", type=float, default=1e-6, help="Actor optimizer learning rate (default: 1e-6).")
+    p.add_argument("--kl-loss-coef", type=float, default=0.01, help="Reference KL regularization coefficient (default: 0.01).")
+    p.add_argument("--max-prompt-length", type=int, default=None, help="Override max prompt token length (default: task recipe).")
+    p.add_argument("--max-response-length", type=int, default=512, help="Override max response token length (default: 512).")
+    p.add_argument("--skills-dir", type=Path, default=None, help="Optional custom skill bank directory (default: skills/<task>).")
     p.add_argument("--rsi-evolve-freq", type=int, default=30, help="EP-RSI outer-loop skill evolution interval (steps).")
     p.add_argument("--rsi-summarizer-api-base", default="", help="OpenAI-compatible local vLLM base URL for EP-RSI summarizer.")
     p.add_argument("--rsi-summarizer-model", default="Qwen/Qwen2.5-32B-Instruct", help="Model name for EP-RSI summarizer.")
     p.add_argument("--rsi-naive", action="store_true", help="Force naive RSI ablation mode (no novelty ranking / admission gate).")
     p.add_argument("--model", default=MODEL, help="Model identifier or local model directory.")
+    p.add_argument("--nnodes", type=int, default=1, help="Number of training nodes (default: 1).")
     p.add_argument("--gpus", type=int, default=8)
     p.add_argument("--tensor-parallel", type=int, default=2)
     p.add_argument("--micro-batch-size", type=int, default=4, help="Memory control for actor forward/backward.")
@@ -69,6 +101,7 @@ def parser():
     p.add_argument("--experiment-name", default=None, help="Experiment run name.")
     p.add_argument("--output-dir", type=Path)
     p.add_argument("--checkpoint", type=Path, help="Evaluation checkpoint directory global_step_N.")
+    p.add_argument("--dry-run", action="store_true", help="Print resolved Hydra command and config without executing or writing files.")
     return p
 
 
@@ -85,7 +118,28 @@ def plan(args, run_dir):
     spec = METHOD_SPECS[args.method]
     recipe = spec["recipe"]
     projection_mode = args.projection or spec["projection_mode"]
+    teacher_skill_mode = args.teacher_skill_mode or spec.get("teacher_skill_mode", "matched")
     entropy_coeff = args.entropy_coeff if args.entropy_coeff is not None else spec.get("entropy_coeff", None)
+    pg_loss_coef = args.pg_loss_coef if args.pg_loss_coef is not None else float(spec.get("pg_loss_coef", 1.0))
+    cov_opsd_mode = args.cov_opsd_mode or spec.get("cov_opsd_mode", "adaptive")
+    cov_opsd_tau = args.cov_opsd_tau if args.cov_opsd_tau is not None else float(spec.get("cov_opsd_tau", 2.5))
+    cov_opsd_partial_beta = (
+        args.cov_opsd_partial_beta
+        if args.cov_opsd_partial_beta is not None
+        else float(spec.get("cov_opsd_partial_beta", 0.5))
+    )
+    cov_opsd_rl_eps = args.cov_opsd_rl_eps if args.cov_opsd_rl_eps is not None else float(spec.get("cov_opsd_rl_eps", 1e-6))
+    cov_opsd_dec_coef = (
+        args.cov_opsd_dec_coef if args.cov_opsd_dec_coef is not None else float(spec.get("cov_opsd_dec_coef", 0.05))
+    )
+    cov_opsd_other_coef = (
+        args.cov_opsd_other_coef
+        if args.cov_opsd_other_coef is not None
+        else float(spec.get("cov_opsd_other_coef", 0.001))
+    )
+    cov_opsd_top_k = args.cov_opsd_top_k if args.cov_opsd_top_k is not None else int(spec.get("cov_opsd_top_k", 64))
+    cov_opsd_max_dec = args.cov_opsd_max_dec if args.cov_opsd_max_dec is not None else int(spec.get("cov_opsd_max_dec", 8))
+    cov_opsd_task_type = args.cov_opsd_task_type or spec.get("cov_opsd_task_type", "auto")
     training = args.mode == "train"
     rsi_enabled = bool(spec.get("rsi_enabled", False)) and training
     rsi_naive = bool(args.rsi_naive or spec.get("rsi_naive", False))
@@ -95,6 +149,9 @@ def plan(args, run_dir):
     val_size = args.val_batch_size if args.val_batch_size is not None else (128 if training else cfg["final_size"])
     mini_batch = args.mini_batch_size if args.mini_batch_size is not None else cfg["mini_batch"]
     max_steps = args.max_steps if args.max_steps is not None else cfg["max_steps"]
+    prompt_tokens = args.max_prompt_length if args.max_prompt_length is not None else cfg["prompt_tokens"]
+    response_tokens = args.max_response_length
+    skills_dir = args.skills_dir.expanduser().resolve() if args.skills_dir is not None else (ROOT / "skills" / args.task)
     logger_backends = [item.strip() for item in args.logger.split(",") if item.strip()]
     logger_override = "trainer.logger=[" + ",".join(logger_backends) + "]"
     exp_name = args.experiment_name or f"{args.task}-{args.method}"
@@ -121,7 +178,8 @@ def plan(args, run_dir):
         "+algorithm.cord.code_causal_rho_turn": args.code_causal_rho_turn,
         "+algorithm.cord.code_causal_adv_scale": args.code_causal_adv_scale,
         "+algorithm.cord.code_causal_adv_clip": args.code_causal_adv_clip,
-        "+algorithm.cord.skills_dir": str(ROOT / "skills" / args.task),
+        "+algorithm.cord.skills_dir": str(skills_dir),
+        "+algorithm.cord.teacher_skill_mode": teacher_skill_mode,
         "+algorithm.rsi.enabled": rsi_enabled,
         "+algorithm.rsi.naive_mode": rsi_naive,
         "+algorithm.rsi.evolve_freq": args.rsi_evolve_freq,
@@ -132,8 +190,8 @@ def plan(args, run_dir):
         "data.val_files": str(run_dir / "data/test.parquet"),
         "data.train_batch_size": train_size,
         "data.val_batch_size": val_size,
-        "data.max_prompt_length": cfg["prompt_tokens"],
-        "data.max_response_length": 512,
+        "data.max_prompt_length": prompt_tokens,
+        "data.max_response_length": response_tokens,
         "data.filter_overlong_prompts": True,
         "data.truncation": "error",
         "data.return_raw_chat": True,
@@ -141,13 +199,23 @@ def plan(args, run_dir):
         "actor_rollout_ref.model.path": args.model,
         "actor_rollout_ref.model.use_remove_padding": True,
         "actor_rollout_ref.model.enable_gradient_checkpointing": True,
-        "actor_rollout_ref.actor.optim.lr": 1e-6,
+        "actor_rollout_ref.actor.optim.lr": args.lr,
         "actor_rollout_ref.actor.checkpoint.contents": ["model", "extra"],
         "actor_rollout_ref.actor.ppo_mini_batch_size": mini_batch,
         "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": args.micro_batch_size,
         "actor_rollout_ref.actor.use_kl_loss": True,
-        "actor_rollout_ref.actor.kl_loss_coef": 0.01,
+        "actor_rollout_ref.actor.kl_loss_coef": args.kl_loss_coef,
         "actor_rollout_ref.actor.kl_loss_type": "low_var_kl",
+        "actor_rollout_ref.actor.pg_loss_coef": pg_loss_coef,
+        "actor_rollout_ref.actor.cov_opsd_mode": cov_opsd_mode,
+        "actor_rollout_ref.actor.cov_opsd_tau": cov_opsd_tau,
+        "actor_rollout_ref.actor.cov_opsd_partial_beta": cov_opsd_partial_beta,
+        "actor_rollout_ref.actor.cov_opsd_rl_eps": cov_opsd_rl_eps,
+        "actor_rollout_ref.actor.cov_opsd_dec_coef": cov_opsd_dec_coef,
+        "actor_rollout_ref.actor.cov_opsd_other_coef": cov_opsd_other_coef,
+        "actor_rollout_ref.actor.cov_opsd_top_k": cov_opsd_top_k,
+        "actor_rollout_ref.actor.cov_opsd_max_dec": cov_opsd_max_dec,
+        "actor_rollout_ref.actor.cov_opsd_task_type": cov_opsd_task_type,
         "actor_rollout_ref.actor.fsdp_config.param_offload": args.param_offload,
         "actor_rollout_ref.actor.fsdp_config.optimizer_offload": args.optimizer_offload,
         "actor_rollout_ref.actor.use_invalid_action_penalty": True,
@@ -179,7 +247,7 @@ def plan(args, run_dir):
         "trainer.project_name": args.project_name,
         "trainer.experiment_name": exp_name,
         "trainer.n_gpus_per_node": args.gpus,
-        "trainer.nnodes": 1,
+        "trainer.nnodes": args.nnodes,
         "trainer.ray_wait_register_center_timeout": 600,
         "trainer.save_freq": save_freq if training else -1,
         "trainer.resume_mode": "disable" if training else "resume_path",
@@ -190,6 +258,7 @@ def plan(args, run_dir):
         "trainer.total_epochs": steps,
         "trainer.val_before_train": (not args.no_val_before_train) if training else True,
         "+trainer.evaluation_output_dir": str(run_dir / "evaluation"),
+        "+trainer.save_val_traces": True,
         "hydra.run.dir": str(run_dir / "hydra"),
         "hydra.job.chdir": False,
     }
@@ -210,10 +279,11 @@ def plan(args, run_dir):
 
 
 def storage_budget_gib(args):
-    """Bound the released 3B recipe; use a larger budget for other models."""
+    """Bound the released 3B recipe; scale proportionally for 7B+ models."""
     model = Path(args.model).expanduser()
     local = model.is_dir()
-    small_model = args.model == MODEL
+    model_lower = str(args.model).lower()
+    small_model = args.model == MODEL or any(tag in model_lower for tag in ("0.5b", "1.5b", "3b"))
     if local:
         for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
             index = model / name
@@ -225,12 +295,15 @@ def storage_budget_gib(args):
             weights = model / "model.safetensors"
             if weights.is_file():
                 small_model = 0 < weights.stat().st_size <= 7 * 1024 ** 3
-    if not small_model:
-        return 100
-    if args.mode == "evaluate":
-        return 8 if local else 16
     save_freq = args.save_freq if args.save_freq is not None else args.steps
     num_ckpts = (args.steps // save_freq) + (1 if args.steps % save_freq else 0) if save_freq > 0 else 1
+    if not small_model:
+        if args.mode == "evaluate":
+            return 16 if local else 32
+        # Each 7B FSDP actor checkpoint is ~28-30 GiB (fp32 master weights) plus HF/runtime cache.
+        return max(120, 40 + 40 * num_ckpts)
+    if args.mode == "evaluate":
+        return 8 if local else 16
     # Each 3B FSDP actor checkpoint is ~13 GiB (fp32 master weights) plus HF/runtime cache.
     return max(64, 24 + 20 * num_ckpts)
 
@@ -355,13 +428,14 @@ def execute(cmd, env, output, run_dir, budget):
 def main():
     p = parser()
     args = p.parse_args()
-    if min(args.gpus, args.tensor_parallel, args.micro_batch_size, args.logprob_micro_batch_size) < 1:
-        p.error("GPU, tensor-parallel and micro-batch counts must be positive.")
+    if min(args.nnodes, args.gpus, args.tensor_parallel, args.micro_batch_size, args.logprob_micro_batch_size) < 1:
+        p.error("Node, GPU, tensor-parallel and micro-batch counts must be positive.")
     if args.gpus % args.tensor_parallel:
         p.error("--gpus must be divisible by --tensor-parallel.")
     minibatch = args.mini_batch_size if args.mini_batch_size is not None else TASKS[args.task]["mini_batch"]
-    if minibatch % (args.gpus * args.micro_batch_size):
-        p.error("PPO mini-batch must divide evenly across GPUs and actor micro-batches.")
+    world_size = args.nnodes * args.gpus
+    if minibatch % (world_size * args.micro_batch_size):
+        p.error("PPO mini-batch must divide evenly across total GPUs (nnodes * gpus) and actor micro-batches.")
     if args.checkpoint and args.mode != "evaluate":
         p.error("--checkpoint is for evaluation.")
     args.output_dir = (args.output_dir or ROOT / "outputs" /
@@ -371,6 +445,52 @@ def main():
     suffix = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:6]
     run_dir = args.output_dir / "runs" / f"{args.mode}-{suffix}"
     cmd, entries, train_size, val_size, checkpoint, values = plan(args, run_dir)
+    if args.dry_run:
+        summary = {
+            "dry_run": True,
+            "mode": args.mode,
+            "task": args.task,
+            "method": args.method,
+            "model": args.model,
+            "output_dir": str(args.output_dir),
+            "storage_budget_gib": storage_budget_gib(args),
+            "key_overrides": {
+                k: values[k]
+                for k in (
+                    "+algorithm.cord.recipe",
+                    "+algorithm.cord.projection_mode",
+                    "+algorithm.cord.skills_dir",
+                    "actor_rollout_ref.model.path",
+                    "actor_rollout_ref.actor.pg_loss_coef",
+                    "actor_rollout_ref.actor.cov_opsd_mode",
+                    "actor_rollout_ref.actor.cov_opsd_tau",
+                    "actor_rollout_ref.actor.cov_opsd_partial_beta",
+                    "actor_rollout_ref.actor.cov_opsd_dec_coef",
+                    "actor_rollout_ref.actor.cov_opsd_other_coef",
+                    "actor_rollout_ref.actor.cov_opsd_top_k",
+                    "actor_rollout_ref.actor.cov_opsd_max_dec",
+                    "actor_rollout_ref.actor.cov_opsd_task_type",
+                    "actor_rollout_ref.actor.optim.lr",
+                    "actor_rollout_ref.actor.kl_loss_coef",
+                    "actor_rollout_ref.actor.ppo_mini_batch_size",
+                    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu",
+                    "actor_rollout_ref.rollout.tensor_model_parallel_size",
+                    "actor_rollout_ref.rollout.gpu_memory_utilization",
+                    "data.max_prompt_length",
+                    "data.max_response_length",
+                    "env.env_name",
+                    "env.max_steps",
+                    "trainer.nnodes",
+                    "trainer.n_gpus_per_node",
+                    "trainer.total_epochs",
+                    "trainer.save_freq",
+                )
+                if k in values
+            },
+            "command": shlex.join(cmd),
+        }
+        print(json.dumps(summary, indent=2))
+        return
     if args.mode == "train":
         ckpt_root = args.output_dir / "checkpoints"
         if ckpt_root.exists() and any(ckpt_root.iterdir()):
@@ -378,7 +498,7 @@ def main():
     elif not (checkpoint / "actor").is_dir():
         p.error(f"Missing checkpoint actor directory: {checkpoint / 'actor'}")
     else:
-        expected = [checkpoint / "actor" / f"model_world_size_{args.gpus}_rank_{rank}.pt" for rank in range(args.gpus)]
+        expected = [checkpoint / "actor" / f"model_world_size_{world_size}_rank_{rank}.pt" for rank in range(world_size)]
         if any(not path.is_file() for path in expected):
             p.error("Checkpoint model shards are incomplete or were saved with a different GPU count.")
     validate_assets(args, entries)

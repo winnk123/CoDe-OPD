@@ -7,6 +7,8 @@ from typing import Dict, List, Optional
 # Resolve skill assets relative to the installed source tree.
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
+VALID_TEACHER_SKILL_MODES = ("matched", "shuffled")
+
 
 def resolve_skills_dir(skills_dir: str) -> str:
     """Resolve a possibly-relative skills_dir against the project root.
@@ -47,17 +49,47 @@ class SkillProvider:
         the corresponding skill; multiple skills can be combined.
     """
 
-    def __init__(self, skills_dir: str, skill_all: bool = False):
+    def __init__(self, skills_dir: str, skill_all: bool = False, teacher_skill_mode: str = "matched"):
+        if teacher_skill_mode not in VALID_TEACHER_SKILL_MODES:
+            raise ValueError(
+                f"teacher_skill_mode must be one of {VALID_TEACHER_SKILL_MODES}, got {teacher_skill_mode!r}"
+            )
         self.skills_dir = resolve_skills_dir(skills_dir)
         self.skill_all = skill_all
+        self.teacher_skill_mode = teacher_skill_mode
         self.skill_mapping = load_skill_mapping(self.skills_dir)
         self.skill_contents = load_skill_content(self.skills_dir, self.skill_mapping)
         self.task_to_skill = self.skill_mapping["task_to_skill"]
         # task_keywords: ordered dict of task_type -> list of keywords (all must match)
         self.task_keywords: Dict[str, List[str]] = self.skill_mapping.get("task_keywords", {})
 
+        # Deterministic cyclic derangement over unique sorted task-specific skill names
+        # (excludes general_skills), guaranteeing 0% self-match even when multiple task_types
+        # alias the same skill file (e.g. ALFWorld pick_and_place / pick_two_obj_and_place).
+        self._specific_skill_names: List[str] = sorted(
+            k for k in self.skill_contents if k != "general_skills"
+        )
+        if len(self._specific_skill_names) >= 2:
+            self._skill_derangement: Dict[str, str] = {
+                name: self._specific_skill_names[(i + 1) % len(self._specific_skill_names)]
+                for i, name in enumerate(self._specific_skill_names)
+            }
+        else:
+            if self.teacher_skill_mode == "shuffled":
+                raise ValueError(
+                    "teacher_skill_mode='shuffled' requires at least 2 task-specific skills for a derangement."
+                )
+            self._skill_derangement = {}
+
         if self.skill_all:
             self._all_skills_text = self._build_all_skills_text()
+
+    def _map_skill_name(self, mapped_name: Optional[str]) -> Optional[str]:
+        if mapped_name is None:
+            return None
+        if self.teacher_skill_mode == "shuffled" and mapped_name in self._skill_derangement:
+            return self._skill_derangement[mapped_name]
+        return mapped_name
 
     def _build_all_skills_text(self) -> str:
         """Concatenate general_skills + all task-specific skills."""
@@ -73,7 +105,7 @@ class SkillProvider:
         general = self.skill_contents.get("general_skills", "")
         parts = [general]
         if task_type:
-            mapped_name = self.task_to_skill.get(task_type)
+            mapped_name = self._map_skill_name(self.task_to_skill.get(task_type))
             if mapped_name and mapped_name in self.skill_contents:
                 parts.append(self.skill_contents[mapped_name])
         return "\n\n".join(parts)
@@ -109,10 +141,32 @@ class SkillProvider:
 
         general = self.skill_contents.get("general_skills", "")
         parts = [general]
-        for task_type in matched_tasks:
-            mapped_name = self.task_to_skill.get(task_type)
-            if mapped_name and mapped_name in self.skill_contents:
-                parts.append(self.skill_contents[mapped_name])
+        if self.teacher_skill_mode == "shuffled":
+            matched_skills: List[str] = []
+            for task_type in matched_tasks:
+                mapped_name = self.task_to_skill.get(task_type)
+                if mapped_name and mapped_name in self.skill_contents and mapped_name not in matched_skills:
+                    matched_skills.append(mapped_name)
+            non_matched = [s for s in self._specific_skill_names if s not in matched_skills]
+            if matched_skills and non_matched:
+                # Start cyclic walk immediately after matched_skills[0], picking only non-matched skills.
+                n_all = len(self._specific_skill_names)
+                start_pos = (self._specific_skill_names.index(matched_skills[0]) + 1) % n_all
+                ordered_non_matched = [
+                    self._specific_skill_names[(start_pos + offset) % n_all]
+                    for offset in range(n_all)
+                    if self._specific_skill_names[(start_pos + offset) % n_all] not in matched_skills
+                ]
+                chosen = ordered_non_matched[: min(len(matched_skills), len(ordered_non_matched))]
+            else:
+                chosen = [self._skill_derangement[s] for s in matched_skills if s in self._skill_derangement]
+            for skill_name in chosen:
+                parts.append(self.skill_contents[skill_name])
+        else:
+            for task_type in matched_tasks:
+                mapped_name = self.task_to_skill.get(task_type)
+                if mapped_name and mapped_name in self.skill_contents:
+                    parts.append(self.skill_contents[mapped_name])
         return "\n\n".join(parts)
 
     def get_privileged_info_from_data_source(self, data_source: str, prompt_text: str) -> str:

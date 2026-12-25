@@ -19,11 +19,49 @@ MODEL = "Qwen/Qwen2.5-3B-Instruct"
 #   - skillsd_ent_bonus:          Skill-SD + static entropy bonus ablation
 #   - ep_rsi:                     EP-RSI full dual-loop (Causal-Group CoDe + contrastive novelty skill evolution)
 #   - rsi_naive:                  Naive RSI ablation (unprojected Skill-SD + unranked online skill summary)
+#   - pure_opsd:                  Pure OPSD baseline (pg_loss_coef=0.0, Skill-SD, no projection)
+#   - cov_opsd_adaptive:          GRPO + Conditional OPSD (Scheme B logit-space RL-gated adaptive, tau=2.5)
+#   - cov_opsd_partial:           GRPO + Conditional OPSD (partial centering, tau=2.5, beta=0.5)
+#   - cov_opsd_fixed:             GRPO + Conditional OPSD (full centering alpha=0, tau=2.5)
+#   - pure_cov_opsd:              Pure Conditional OPSD (pg_loss_coef=0.0, full centering alpha=0, tau=2.5)
 # Legacy names ("skillsd_code", "skillsd", "sdar") are kept for backward compatibility.
 METHOD_SPECS = {
-    "pure_grpo": {"recipe": "none", "projection_mode": "none"},
-    "pure_grpo_proj": {"recipe": "none", "projection_mode": "proj_grpo"},
-    "skillsd_base": {"recipe": "skillsd", "projection_mode": "none"},
+    "pure_grpo": {"recipe": "none", "projection_mode": "none", "pg_loss_coef": 1.0},
+    "pure_grpo_proj": {"recipe": "none", "projection_mode": "proj_grpo", "pg_loss_coef": 1.0},
+    "pure_opsd": {"recipe": "skillsd", "projection_mode": "none", "pg_loss_coef": 0.0},
+    "skillsd_base": {"recipe": "skillsd", "projection_mode": "none", "pg_loss_coef": 1.0},
+    "skillsd_shuffled": {"recipe": "skillsd", "projection_mode": "none", "teacher_skill_mode": "shuffled"},
+    "teacher_free_k1": {"recipe": "teacher_free_k1", "projection_mode": "none"},
+    "teacher_free_randsign": {"recipe": "teacher_free_randsign", "projection_mode": "none"},
+    "cov_opsd_adaptive": {
+        "recipe": "skillsd",
+        "projection_mode": "cov_opsd",
+        "pg_loss_coef": 1.0,
+        "cov_opsd_mode": "adaptive",
+        "cov_opsd_tau": 2.5,
+    },
+    "cov_opsd_partial": {
+        "recipe": "skillsd",
+        "projection_mode": "cov_opsd",
+        "pg_loss_coef": 1.0,
+        "cov_opsd_mode": "partial",
+        "cov_opsd_tau": 2.5,
+        "cov_opsd_partial_beta": 0.5,
+    },
+    "cov_opsd_fixed": {
+        "recipe": "skillsd",
+        "projection_mode": "cov_opsd",
+        "pg_loss_coef": 1.0,
+        "cov_opsd_mode": "fixed",
+        "cov_opsd_tau": 2.5,
+    },
+    "pure_cov_opsd": {
+        "recipe": "skillsd",
+        "projection_mode": "cov_opsd",
+        "pg_loss_coef": 0.0,
+        "cov_opsd_mode": "fixed",
+        "cov_opsd_tau": 2.5,
+    },
     "skillsd_cord": {"recipe": "skillsd", "projection_mode": "cord"},
     "skillsd_code": {"recipe": "skillsd", "projection_mode": "code"},
     "skillsd_code_local": {"recipe": "skillsd", "projection_mode": "code"},
@@ -47,6 +85,7 @@ PROJECTION_MODES = (
     "cord",
     "code",
     "code_causal",
+    "cov_opsd",
     "proj_opsd",
     "proj_grpo",
     "proj_both",

@@ -73,17 +73,29 @@ class DataParallelPPOActor(BasePPOActor):
         self.device_name = get_device_name()
 
     def _forward_micro_batch(
-        self, micro_batch, temperature, calculate_entropy=False, calculate_code_stats=False
+        self,
+        micro_batch,
+        temperature,
+        calculate_entropy=False,
+        calculate_code_stats=False,
+        extract_dec_positions=None,
+        extract_dec_valid_mask=None,
     ):
         """
         Returns:
-            When calculate_code_stats is False:
+            When calculate_code_stats is False and extract_dec_positions is None:
                 (entropy, log_probs) each of shape (bs, response_len)
-            When calculate_code_stats is True:
+            When calculate_code_stats is True and extract_dec_positions is None:
                 (entropy, log_probs, code_stats) where code_stats holds detached
                 per-token fp64 tensors (dot_q_h, h_norm2, q_norm2, exact_entropy) of shape (bs, response_len).
+            When extract_dec_positions is provided:
+                appends ``dec_pack = (dec_logits, matched_dec_mask, vocab_size)`` as the last return element,
+                where ``dec_logits`` has shape ``(N_matched, vocab_size)`` aligned with ``responses[:, dec_pos]``.
         """
         response_length = micro_batch["responses"].size(-1)
+        extract_dec = extract_dec_positions is not None
+        dec_valid_mask = extract_dec_valid_mask.bool() if extract_dec else None
+        dec_pack = None
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch:
             for key in micro_batch["multi_modal_inputs"][0].keys():
@@ -154,6 +166,8 @@ class DataParallelPPOActor(BasePPOActor):
                 if self.use_fused_kernels:
                     if calculate_code_stats:
                         raise NotImplementedError("CoDe logit projection requires use_fused_kernels=False.")
+                    if extract_dec:
+                        raise NotImplementedError("Cov-OPSD decision logit extraction requires use_fused_kernels=False.")
                     log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
                     entropy_rmpad = output.entropy.squeeze(0)  # (total_nnz,)
                 else:
@@ -162,13 +176,37 @@ class DataParallelPPOActor(BasePPOActor):
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
                     inplace_backward = True
-                    if calculate_entropy or calculate_code_stats:
+                    if calculate_entropy or calculate_code_stats or extract_dec:
                         inplace_backward = False
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
                         inplace_backward=inplace_backward,
                     )
+
+                    if extract_dec:
+                        if self.use_ulysses_sp:
+                            raise NotImplementedError(
+                                "Cov-OPSD decision logit extraction requires ulysses_sequence_parallel_size == 1."
+                            )
+                        b_dec, m_dec = torch.nonzero(dec_valid_mask, as_tuple=True)
+                        matched_dec_mask = torch.zeros_like(dec_valid_mask, dtype=torch.bool)
+                        if b_dec.numel() > 0 and indices.numel() > 0:
+                            resp_start = seqlen - response_length - 1
+                            pos_dec = extract_dec_positions[b_dec, m_dec].long()
+                            target_flat = (b_dec * seqlen + (resp_start + pos_dec)).to(dtype=indices.dtype)
+                            found_idx = torch.searchsorted(indices, target_flat)
+                            in_bounds = found_idx < indices.numel()
+                            safe_idx = found_idx.clamp(max=indices.numel() - 1)
+                            matched = in_bounds & (indices[safe_idx] == target_flat)
+                            if matched.any():
+                                matched_dec_mask[b_dec[matched], m_dec[matched]] = True
+                                dec_logits_out = logits_rmpad[safe_idx[matched]]
+                            else:
+                                dec_logits_out = logits_rmpad.new_empty((0, logits_rmpad.size(-1)))
+                        else:
+                            dec_logits_out = logits_rmpad.new_empty((0, logits_rmpad.size(-1)))
+                        dec_pack = (dec_logits_out, matched_dec_mask, int(logits_rmpad.size(-1)))
 
                     if (calculate_entropy or calculate_code_stats) and not self.use_ulysses_sp:
                         # Compute entropy & CoDe vocab stats ONLY on response tokens to save VRAM & compute.
@@ -294,6 +332,8 @@ class DataParallelPPOActor(BasePPOActor):
                 if self.use_fused_kernels:
                     if calculate_code_stats:
                         raise NotImplementedError("CoDe logit projection requires use_fused_kernels=False.")
+                    if extract_dec:
+                        raise NotImplementedError("Cov-OPSD decision logit extraction requires use_fused_kernels=False.")
                     log_probs = output.log_probs[:, -response_length - 1 : -1]
                     entropy = output.entropy[:, -response_length - 1 : -1]  # (bsz, response_length)
 
@@ -316,7 +356,20 @@ class DataParallelPPOActor(BasePPOActor):
                             "q_norm2": q_n2.view(bsz_l, resp_l),
                             "exact_entropy": ex_ent.view(bsz_l, resp_l),
                         }
+                    if extract_dec:
+                        b_dec, m_dec = torch.nonzero(dec_valid_mask, as_tuple=True)
+                        matched_dec_mask = dec_valid_mask.clone()
+                        if b_dec.numel() > 0:
+                            pos_dec = extract_dec_positions[b_dec, m_dec].long()
+                            dec_logits_out = logits[b_dec, pos_dec]
+                        else:
+                            dec_logits_out = logits.new_empty((0, logits.size(-1)))
+                        dec_pack = (dec_logits_out, matched_dec_mask, int(logits.size(-1)))
 
+            if extract_dec:
+                if calculate_code_stats:
+                    return entropy, log_probs, code_stats, dec_pack
+                return entropy, log_probs, dec_pack
             if calculate_code_stats:
                 return entropy, log_probs, code_stats
             return entropy, log_probs
@@ -358,7 +411,7 @@ class DataParallelPPOActor(BasePPOActor):
         return grad_norm
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
-    def compute_log_prob(self, data: DataProto, calculate_entropy=False) -> torch.Tensor:
+    def compute_log_prob(self, data: DataProto, calculate_entropy=False, return_dec_logits=False) -> torch.Tensor:
         """Compute the log probability of the responses given input_ids, attention_mask and position_ids
 
         Args:
@@ -374,7 +427,9 @@ class DataParallelPPOActor(BasePPOActor):
                 ``responses``:  tensor of shape [batch_size, response_length]. torch.int64.
 
         Returns:
-            torch.Tensor: the log_prob tensor
+            When ``return_dec_logits`` is False: ``(log_probs, entropys)``.
+            When ``return_dec_logits`` is True and decision metadata is in ``data.batch``:
+                ``(log_probs, entropys, {"teacher_dec_ids": ..., "teacher_dec_logits": ...})``.
         """
         # set to eval
         self.actor_module.eval()
@@ -383,7 +438,19 @@ class DataParallelPPOActor(BasePPOActor):
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
 
+        do_dec = (
+            bool(return_dec_logits)
+            and ("dec_positions" in data.batch.keys())
+            and ("dec_valid_mask" in data.batch.keys())
+        )
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+        if do_dec:
+            select_keys.extend(["dec_positions", "dec_valid_mask"])
+            from verl.trainer.ppo.cord_utils import pack_teacher_dec_logits
+
+            cov_top_k = int(data.meta_info.get("cov_opsd_top_k", self.config.get("cov_opsd_top_k", 64)))
+            action_head_ids = data.meta_info.get("cov_opsd_action_head_ids", ())
+
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -400,11 +467,35 @@ class DataParallelPPOActor(BasePPOActor):
 
         log_probs_lst = []
         entropy_lst = []
+        dec_ids_lst = []
+        dec_logits_lst = []
         for micro_batch in micro_batches:
             if isinstance(micro_batch, DataProto):
                 micro_batch = {**micro_batch.batch, **micro_batch.non_tensor_batch}
             with torch.no_grad():
-                entropy, log_probs = self._forward_micro_batch(micro_batch, temperature=temperature, calculate_entropy=calculate_entropy)
+                if do_dec:
+                    entropy, log_probs, dec_pack = self._forward_micro_batch(
+                        micro_batch,
+                        temperature=temperature,
+                        calculate_entropy=calculate_entropy,
+                        extract_dec_positions=micro_batch["dec_positions"],
+                        extract_dec_valid_mask=micro_batch["dec_valid_mask"],
+                    )
+                    dec_logits, matched_mask, _ = dec_pack
+                    mb_dec_ids, mb_dec_logits = pack_teacher_dec_logits(
+                        dec_logits=dec_logits,
+                        responses=micro_batch["responses"],
+                        dec_positions=micro_batch["dec_positions"],
+                        dec_valid_mask=matched_mask,
+                        action_head_ids=action_head_ids,
+                        top_k=cov_top_k,
+                    )
+                    dec_ids_lst.append(mb_dec_ids)
+                    dec_logits_lst.append(mb_dec_logits)
+                else:
+                    entropy, log_probs = self._forward_micro_batch(
+                        micro_batch, temperature=temperature, calculate_entropy=calculate_entropy
+                    )
             log_probs_lst.append(log_probs)
             if calculate_entropy:
                 entropy_lst.append(entropy)
@@ -413,11 +504,24 @@ class DataParallelPPOActor(BasePPOActor):
         entropys = None
         if calculate_entropy:
             entropys = torch.concat(entropy_lst, dim=0)
+        dec_tensors = None
+        if do_dec:
+            teacher_dec_ids = torch.concat(dec_ids_lst, dim=0)
+            teacher_dec_logits = torch.concat(dec_logits_lst, dim=0)
         if use_dynamic_bsz:
             indices = list(itertools.chain.from_iterable(indices))
             assert len(indices) == log_probs.size(0), f"{len(indices)} vs. {log_probs.size()}"
             revert_indices = torch.tensor(get_reverse_idx(indices), dtype=torch.long)
             log_probs = log_probs[revert_indices]
+            if do_dec:
+                teacher_dec_ids = teacher_dec_ids[revert_indices]
+                teacher_dec_logits = teacher_dec_logits[revert_indices]
+        if do_dec:
+            dec_tensors = {
+                "teacher_dec_ids": teacher_dec_ids,
+                "teacher_dec_logits": teacher_dec_logits,
+            }
+            return log_probs, entropys, dec_tensors
 
         return log_probs, entropys
 
@@ -432,12 +536,15 @@ class DataParallelPPOActor(BasePPOActor):
         from verl.trainer.ppo.cord_utils import (
             CORD_RECIPES,
             DUAL_BRANCH_PROJECTION_MODES,
+            VALID_COV_OPSD_MODES,
             VALID_PROJECTION_MODES,
             combine_cord_gradients,
             compute_code_distillation_loss,
+            compute_conditional_opsd_loss,
             compute_cord_loss,
             compute_dual_branch_diagnostics,
             compute_dual_branch_surrogate_loss,
+            recipe_requires_teacher,
         )
 
         use_cord = self.config.get("use_cord_loss", False)
@@ -449,18 +556,32 @@ class DataParallelPPOActor(BasePPOActor):
             raise ValueError(f"Unknown CORD recipe: {recipe}")
         if projection_mode not in VALID_PROJECTION_MODES:
             raise ValueError(f"Unknown cord_projection_mode: {projection_mode}")
+        needs_teacher = use_cord and recipe_requires_teacher(recipe)
         use_dual_branch = projection_mode in DUAL_BRANCH_PROJECTION_MODES or (use_cord and projection_mode == "code")
         use_causal_code = use_cord and projection_mode == "code_causal"
+        use_cov_opsd = use_cord and projection_mode == "cov_opsd"
+        cov_opsd_mode = str(self.config.get("cov_opsd_mode", "adaptive"))
+        cov_opsd_tau = float(self.config.get("cov_opsd_tau", 2.5))
+        cov_opsd_partial_beta = float(self.config.get("cov_opsd_partial_beta", 0.5))
+        cov_opsd_rl_eps = float(self.config.get("cov_opsd_rl_eps", 1e-6))
+        cov_opsd_dec_coef = float(self.config.get("cov_opsd_dec_coef", 0.05))
+        cov_opsd_other_coef = float(self.config.get("cov_opsd_other_coef", 0.001))
+        if use_cov_opsd and cov_opsd_mode not in VALID_COV_OPSD_MODES:
+            raise ValueError(f"Unknown cov_opsd_mode: {cov_opsd_mode!r}")
 
         select_keys = ["responses", "input_ids", "attention_mask", "position_ids", "old_log_probs", "advantages"]
         if multi_turn:
             select_keys.append("loss_mask")
         if self.config.use_kl_loss:
             select_keys.append("ref_log_prob")
-        if use_cord:
+        if needs_teacher:
             select_keys.append("teacher_log_probs")
         if use_causal_code and "causal_future_ent_adv" in data.batch.keys():
             select_keys.append("causal_future_ent_adv")
+        if use_cov_opsd:
+            for cov_key in ("dec_positions", "dec_group_ids", "dec_valid_mask", "teacher_dec_ids", "teacher_dec_logits"):
+                if cov_key in data.batch.keys():
+                    select_keys.append(cov_key)
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 
@@ -537,8 +658,35 @@ class DataParallelPPOActor(BasePPOActor):
                     )
                     calculate_code_stats = use_dual_branch or use_causal_code or log_branch_diag_on_none
                     calculate_entropy = (entropy_coeff != 0) or needs_entropy_for_proj
+                    has_cov_tensors = use_cov_opsd and all(
+                        k in data for k in ("dec_positions", "dec_group_ids", "dec_valid_mask", "teacher_dec_ids", "teacher_dec_logits")
+                    )
+                    if use_cov_opsd and not has_cov_tensors:
+                        raise ValueError(
+                            "cord_projection_mode='cov_opsd' requires dec_positions, dec_group_ids, "
+                            "dec_valid_mask, teacher_dec_ids, and teacher_dec_logits in DataProto.batch."
+                        )
                     code_stats = None
-                    if calculate_code_stats:
+                    dec_pack = None
+                    if has_cov_tensors:
+                        if calculate_code_stats:
+                            entropy, log_prob, code_stats, dec_pack = self._forward_micro_batch(
+                                micro_batch=data,
+                                temperature=temperature,
+                                calculate_entropy=calculate_entropy,
+                                calculate_code_stats=True,
+                                extract_dec_positions=data["dec_positions"],
+                                extract_dec_valid_mask=data["dec_valid_mask"],
+                            )
+                        else:
+                            entropy, log_prob, dec_pack = self._forward_micro_batch(
+                                micro_batch=data,
+                                temperature=temperature,
+                                calculate_entropy=calculate_entropy,
+                                extract_dec_positions=data["dec_positions"],
+                                extract_dec_valid_mask=data["dec_valid_mask"],
+                            )
+                    elif calculate_code_stats:
                         entropy, log_prob, code_stats = self._forward_micro_batch(
                             micro_batch=data,
                             temperature=temperature,
@@ -574,9 +722,9 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         raise ValueError(f"Unsupported loss_mode: {loss_mode}")
 
-                    pg_loss_coef = self.config.get("pg_loss_coef", 1.0)
-                    if use_dual_branch:
-                        if loss_mode != "vanilla":
+                    pg_loss_coef = float(self.config.get("pg_loss_coef", 1.0))
+                    if use_dual_branch or pg_loss_coef == 0.0:
+                        if use_dual_branch and loss_mode != "vanilla":
                             raise NotImplementedError(
                                 f"Dual-branch projection ({projection_mode}) requires policy_loss.loss_mode='vanilla', got {loss_mode!r}"
                             )
@@ -627,9 +775,21 @@ class DataParallelPPOActor(BasePPOActor):
                     else:
                         loss_scale = 1.0 / self.gradient_accumulation
 
+                    if pg_loss_coef == 0.0:
+                        base_policy_loss = aux_reg_loss if aux_reg_loss is not None else (0.0 * log_prob.sum())
+                    else:
+                        base_policy_loss = (
+                            pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
+                        )
+
                     if use_dual_branch:
-                        teacher_lp = data["teacher_log_probs"] if use_cord else None
+                        teacher_lp = data["teacher_log_probs"] if needs_teacher else None
                         effective_recipe = recipe if use_cord else "none"
+                        randsign_xi = (
+                            torch.randint(0, 2, log_prob.shape, device=log_prob.device).to(dtype=log_prob.dtype) * 2.0 - 1.0
+                            if effective_recipe == "teacher_free_randsign"
+                            else None
+                        )
                         surrogate_loss, raw_distill_val, branch_metrics = compute_dual_branch_surrogate_loss(
                             student_log_probs=log_prob,
                             entropy=entropy,
@@ -651,6 +811,7 @@ class DataParallelPPOActor(BasePPOActor):
                             loss_agg_mode=loss_agg_mode,
                             eps=code_eps,
                             h_norm2_min=code_h_norm2_min,
+                            randsign_xi=randsign_xi,
                         )
                         total_loss = surrogate_loss if aux_reg_loss is None else (surrogate_loss + aux_reg_loss)
                         (total_loss * loss_scale).backward()
@@ -658,8 +819,59 @@ class DataParallelPPOActor(BasePPOActor):
                         if use_cord:
                             log_payload["actor/cord_distillation_loss"] = raw_distill_val
                         append_to_dict(metrics, log_payload)
+                    elif use_cov_opsd:
+                        student_dec_logits, matched_dec_mask, vocab_size = dec_pack
+                        cond_loss, cov_metrics = compute_conditional_opsd_loss(
+                            student_dec_logits=student_dec_logits,
+                            teacher_dec_logits=data["teacher_dec_logits"],
+                            dec_group_ids=data["dec_group_ids"],
+                            dec_valid_mask=matched_dec_mask,
+                            advantages=advantages,
+                            old_log_probs=old_log_prob,
+                            student_log_probs=log_prob,
+                            responses=responses,
+                            dec_positions=data["dec_positions"],
+                            teacher_dec_ids=data["teacher_dec_ids"],
+                            cliprange=clip_ratio,
+                            cliprange_low=clip_ratio_low,
+                            cliprange_high=clip_ratio_high,
+                            clip_ratio_c=clip_ratio_c,
+                            tau=cov_opsd_tau,
+                            mode=cov_opsd_mode,
+                            partial_beta=cov_opsd_partial_beta,
+                            rl_eps=cov_opsd_rl_eps,
+                            vocab_size=vocab_size,
+                        )
+                        # Strictly exclude decision tokens from non-decision OPSD to avoid double-counting.
+                        non_dec_mask = response_mask.clone()
+                        if matched_dec_mask.any():
+                            b_m, m_m = torch.nonzero(matched_dec_mask, as_tuple=True)
+                            non_dec_mask[b_m, data["dec_positions"][b_m, m_m].long()] = 0
+                        if cov_opsd_other_coef != 0.0 and (non_dec_mask > 0).any():
+                            other_distill_loss = compute_cord_loss(
+                                student_log_probs=log_prob,
+                                teacher_log_probs=data["teacher_log_probs"] if needs_teacher else None,
+                                old_log_probs=old_log_prob,
+                                response_mask=non_dec_mask,
+                                recipe=recipe,
+                                loss_agg_mode=loss_agg_mode,
+                            )
+                        else:
+                            other_distill_loss = 0.0 * log_prob.sum()
+                        total_loss = (
+                            base_policy_loss
+                            + cov_opsd_dec_coef * cond_loss
+                            + cov_opsd_other_coef * other_distill_loss
+                        )
+                        (total_loss * loss_scale).backward()
+                        log_payload = {
+                            "actor/cov_opsd_cond_loss": cond_loss.detach().item(),
+                            "actor/cord_distillation_loss": other_distill_loss.detach().item(),
+                            **cov_metrics,
+                        }
+                        append_to_dict(metrics, log_payload)
                     elif use_cord and projection_mode == "cord":
-                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
+                        policy_loss = base_policy_loss
                         if cord_parameters is None:
                             cord_parameters = [p for p in self.actor_module.parameters() if p.requires_grad]
 
@@ -677,7 +889,7 @@ class DataParallelPPOActor(BasePPOActor):
                         )
                         distillation_loss = compute_cord_loss(
                             student_log_probs=student_log_probs,
-                            teacher_log_probs=data["teacher_log_probs"],
+                            teacher_log_probs=data["teacher_log_probs"] if needs_teacher else None,
                             old_log_probs=old_log_prob,
                             response_mask=response_mask,
                             recipe=recipe,
@@ -691,14 +903,21 @@ class DataParallelPPOActor(BasePPOActor):
                         self.actor_optimizer.zero_grad()
                         append_to_dict(metrics, {"actor/cord_distillation_loss": distillation_loss.detach().item()})
                     elif use_cord and projection_mode == "none":
-                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
+                        policy_loss = base_policy_loss
+                        teacher_lp = data["teacher_log_probs"] if needs_teacher else None
+                        randsign_xi = (
+                            torch.randint(0, 2, log_prob.shape, device=log_prob.device).to(dtype=log_prob.dtype) * 2.0 - 1.0
+                            if recipe == "teacher_free_randsign"
+                            else None
+                        )
                         distillation_loss = compute_cord_loss(
                             student_log_probs=log_prob,
-                            teacher_log_probs=data["teacher_log_probs"],
+                            teacher_log_probs=teacher_lp,
                             old_log_probs=old_log_prob,
                             response_mask=response_mask,
                             recipe=recipe,
                             loss_agg_mode=loss_agg_mode,
+                            randsign_xi=randsign_xi,
                         )
                         coefficient = CORD_RECIPES[recipe]["coefficient"]
                         ((policy_loss + distillation_loss * coefficient) * loss_scale).backward()
@@ -718,7 +937,7 @@ class DataParallelPPOActor(BasePPOActor):
                                 exact_entropy=code_stats.get("exact_entropy"),
                                 entropy=entropy,
                                 recipe=recipe,
-                                teacher_log_probs=data["teacher_log_probs"],
+                                teacher_log_probs=teacher_lp,
                                 cliprange=clip_ratio,
                                 cliprange_low=clip_ratio_low,
                                 cliprange_high=clip_ratio_high,
@@ -727,11 +946,16 @@ class DataParallelPPOActor(BasePPOActor):
                                 loss_agg_mode=loss_agg_mode,
                                 eps=code_eps,
                                 h_norm2_min=code_h_norm2_min,
+                                randsign_xi=randsign_xi,
                             )
                             log_payload.update(branch_metrics)
                         append_to_dict(metrics, log_payload)
                     elif use_cord and projection_mode == "code_causal":
-                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
+                        if not needs_teacher:
+                            raise ValueError(
+                                f"projection_mode='code_causal' requires a teacher-conditioned recipe, got {recipe!r}"
+                            )
+                        policy_loss = base_policy_loss
                         causal_adv = data["causal_future_ent_adv"] if (use_causal_code and "causal_future_ent_adv" in data) else None
                         code_surrogate_loss, raw_distill_val, code_metrics = compute_code_distillation_loss(
                             student_log_probs=log_prob,
@@ -758,7 +982,7 @@ class DataParallelPPOActor(BasePPOActor):
                             },
                         )
                     else:
-                        policy_loss = pg_loss * pg_loss_coef if aux_reg_loss is None else (pg_loss * pg_loss_coef + aux_reg_loss)
+                        policy_loss = base_policy_loss
                         (policy_loss * loss_scale).backward()
                         if code_stats is not None:
                             branch_metrics = compute_dual_branch_diagnostics(

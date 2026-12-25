@@ -10,9 +10,14 @@ from tqdm import tqdm
 from verl import DataProto
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 from verl.trainer.ppo.cord_utils import (
+    build_decision_mask,
     compute_causal_group_future_entropy_adv,
     compute_closed_loop_probes,
+    get_action_head_token_ids,
+    pack_decision_positions,
+    recipe_requires_teacher,
 )
+from verl.trainer.ppo.rlsd_ray_trainer import RLSDRayTrainer, build_teacher_batch
 from verl.trainer.ppo.core_algos import agg_loss
 from verl.trainer.ppo.ray_trainer import (
     _timer,
@@ -22,7 +27,6 @@ from verl.trainer.ppo.ray_trainer import (
     compute_response_mask,
 )
 from verl.trainer.ppo.reward import compute_reward, compute_reward_async
-from verl.trainer.ppo.rlsd_ray_trainer import RLSDRayTrainer
 from verl.utils.metric import reduce_metrics
 from verl.trainer.ppo.metric_utils import (
     compute_data_metrics,
@@ -238,6 +242,63 @@ class SkillSDRayTrainer(RLSDRayTrainer):
         )
         return float(res["delta_rsi"])
 
+    def _resolve_cov_opsd_task_type(self) -> str:
+        task_type = str(self.config.actor_rollout_ref.actor.get("cov_opsd_task_type", "auto")).lower().strip()
+        if task_type and task_type != "auto":
+            return task_type
+        env_cfg = self.config.get("env", None)
+        env_name = str(env_cfg.get("env_name", "")).lower() if env_cfg is not None else ""
+        if "alfworld" in env_name:
+            return "alfworld"
+        if "search" in env_name:
+            return "search"
+        return "webshop"
+
+    def _compute_teacher_log_probs(self, batch: DataProto, return_dec_logits: bool = False):
+        """Compute teacher log probs, and optionally compact decision-token logits for Cov-OPSD."""
+        if not return_dec_logits:
+            return super()._compute_teacher_log_probs(batch)
+
+        actor_cfg = self.config.actor_rollout_ref.actor
+        task_type = self._resolve_cov_opsd_task_type()
+        max_dec = int(actor_cfg.get("cov_opsd_max_dec", 8))
+        top_k = int(actor_cfg.get("cov_opsd_top_k", 64))
+
+        dec_mask = build_decision_mask(
+            responses=batch.batch["responses"],
+            response_mask=batch.batch["response_mask"],
+            tokenizer=self.tokenizer,
+            task_type=task_type,
+        )
+        dec_positions, dec_group_ids, dec_valid_mask = pack_decision_positions(
+            dec_mask, max_dec_per_traj=max_dec
+        )
+        action_head_ids = get_action_head_token_ids(self.tokenizer, task_type)
+
+        teacher_batch = build_teacher_batch(
+            batch=batch,
+            skill_provider=self.skill_provider,
+            tokenizer=self.tokenizer,
+            max_prompt_length=self.config.data.max_prompt_length,
+            truncation=self.config.data.get("truncation", "left"),
+        )
+        teacher_batch.batch["dec_positions"] = dec_positions
+        teacher_batch.batch["dec_group_ids"] = dec_group_ids
+        teacher_batch.batch["dec_valid_mask"] = dec_valid_mask
+        teacher_batch.meta_info["return_dec_logits"] = True
+        teacher_batch.meta_info["cov_opsd_top_k"] = top_k
+        teacher_batch.meta_info["cov_opsd_action_head_ids"] = action_head_ids
+
+        teacher_output = self.actor_rollout_wg.compute_log_prob(teacher_batch)
+        return {
+            "teacher_log_probs": teacher_output.batch["old_log_probs"],
+            "dec_positions": dec_positions,
+            "dec_group_ids": dec_group_ids,
+            "dec_valid_mask": dec_valid_mask,
+            "teacher_dec_ids": teacher_output.batch["teacher_dec_ids"],
+            "teacher_dec_logits": teacher_output.batch["teacher_dec_logits"],
+        }
+
     def fit(self):
         """
         Train with GRPO advantages and skill-conditioned teacher log probabilities.
@@ -355,11 +416,23 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                         old_log_prob.batch.pop("entropys")
                         batch = batch.union(old_log_prob)
 
-                    # Compute the skill-conditioned teacher signal (skipped for pure_grpo).
-                    if self.config.actor_rollout_ref.actor.get("use_cord_loss", True):
+                    # Compute the skill-conditioned teacher signal (skipped for pure_grpo & teacher-free controls).
+                    cord_recipe = self.config.actor_rollout_ref.actor.get("cord_recipe", "skillsd")
+                    teacher_skill_mode = self.config.actor_rollout_ref.actor.get("teacher_skill_mode", "matched")
+                    metrics["actor/teacher_skill_shuffled"] = 1.0 if teacher_skill_mode == "shuffled" else 0.0
+                    if self.config.actor_rollout_ref.actor.get("use_cord_loss", True) and recipe_requires_teacher(cord_recipe):
                         with _timer("teacher_forward", timing_raw):
-                            teacher_log_probs = self._compute_teacher_log_probs(batch)
-                            batch.batch["teacher_log_probs"] = teacher_log_probs
+                            if projection_mode == "cov_opsd":
+                                teacher_cov = self._compute_teacher_log_probs(batch, return_dec_logits=True)
+                                for k, v in teacher_cov.items():
+                                    batch.batch[k] = v
+                                dec_cnt = float(teacher_cov["dec_valid_mask"].sum().item())
+                                resp_cnt = float((batch.batch["response_mask"] > 0).sum().clamp_min(1).item())
+                                metrics["actor/cov_opsd_batch_dec_count"] = dec_cnt
+                                metrics["actor/cov_opsd_batch_dec_frac"] = dec_cnt / resp_cnt
+                            else:
+                                teacher_log_probs = self._compute_teacher_log_probs(batch)
+                                batch.batch["teacher_log_probs"] = teacher_log_probs
 
                     if self.use_reference_policy:
                         with _timer("ref", timing_raw):
