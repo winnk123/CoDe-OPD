@@ -329,7 +329,9 @@ def validate_assets(args, entries):
 def _runtime_dirs(output):
     temporary = ROOT / "t" / hashlib.sha256(str(output).encode()).hexdigest()[:8]
     env_ray_tmp = os.environ.get("RAY_TMPDIR", "").strip()
-    ray_tmpdir = Path(env_ray_tmp).expanduser().resolve() if env_ray_tmp else (ROOT / "r")
+    # Keep RAY_TMPDIR unresolved (e.g. /tmp/r -> /workspace/data/cache/ray) so Ray AF_UNIX
+    # socket paths stay well below the Linux 107-byte sun_path limit.
+    ray_tmpdir = Path(env_ray_tmp).expanduser() if env_ray_tmp else (ROOT / "r")
     return temporary, ray_tmpdir
 
 
