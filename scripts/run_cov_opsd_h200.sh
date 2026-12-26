@@ -6,8 +6,8 @@
 # (WebShop or ALFWorld), saving each (model, task) into its own non-overlapping output directory.
 #
 # Default arms:
-#   ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_adaptive cov_opsd_partial"
-#   (Additional supported arms: cov_opsd_fixed pure_cov_opsd skillsd_cord skillsd_code_causal)
+#   ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive"
+#   (Additional supported arms: cov_opsd_partial decision_mask_only pure_cov_opsd skillsd_cord skillsd_code_causal)
 #
 # Examples:
 #   # 1. Dry-run both 3B & 7B across all default arms on WebShop (no GPUs required):
@@ -36,7 +36,7 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
 
 # --- Task & Arm Selection ---
 export TASK="${TASK:-webshop}"
-export ARMS="${ARMS:-pure_grpo pure_opsd skillsd_base cov_opsd_adaptive cov_opsd_partial}"
+export ARMS="${ARMS:-pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive}"
 export NNODES="${NNODES:-1}"
 export GPUS="${GPUS:-8}"
 export SEED="${SEED:-0}"

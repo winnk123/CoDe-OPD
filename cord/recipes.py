@@ -55,6 +55,15 @@ METHOD_SPECS = {
         "cov_opsd_mode": "fixed",
         "cov_opsd_tau": 2.5,
     },
+    "decision_mask_only": {
+        "recipe": "skillsd",
+        "projection_mode": "cov_opsd",
+        "pg_loss_coef": 1.0,
+        "cov_opsd_mode": "fixed",
+        "cov_opsd_tau": 2.5,
+        "cov_opsd_dec_coef": 0.0,
+        "cov_opsd_other_coef": 0.001,
+    },
     "pure_cov_opsd": {
         "recipe": "skillsd",
         "projection_mode": "cov_opsd",

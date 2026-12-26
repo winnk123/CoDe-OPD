@@ -71,6 +71,7 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
                 "cov_opsd_adaptive",
                 "cov_opsd_partial",
                 "cov_opsd_fixed",
+                "decision_mask_only",
                 "pure_cov_opsd",
             ) and train_rows:
                 for req_key in ("actor/cov_opsd_alpha", "actor/cov_opsd_dec_count"):
@@ -142,6 +143,7 @@ def main():
             "cov_opsd_adaptive",
             "cov_opsd_partial",
             "cov_opsd_fixed",
+            "decision_mask_only",
             "pure_cov_opsd",
             "skillsd_cord",
             "skillsd_code",
