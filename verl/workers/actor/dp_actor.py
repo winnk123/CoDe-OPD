@@ -655,6 +655,7 @@ class DataParallelPPOActor(BasePPOActor):
                         (projection_mode == "none")
                         and (loss_mode == "vanilla")
                         and (not self.use_fused_kernels)
+                        and (os.environ.get("CODE_OPD_DISABLE_BRANCH_DIAG", "0") != "1")
                     )
                     calculate_code_stats = use_dual_branch or use_causal_code or log_branch_diag_on_none
                     calculate_entropy = (entropy_coeff != 0) or needs_entropy_for_proj

@@ -394,9 +394,15 @@ def execute(cmd, env, output, run_dir, budget):
 
         def monitor():
             while not stop.wait(10):
-                if shutil.disk_usage(output).free < RESERVE:
+                try:
+                    free_bytes = shutil.disk_usage(output).free
+                    used_bytes = sum(tree_bytes(Path(p)) for p in budget["tracked_roots"])
+                except OSError:
+                    # Tolerate transient NAS/NFS stat hiccups without killing the monitor thread.
+                    continue
+                if free_bytes < RESERVE:
                     violation.append("Free space dropped below the 64 GiB reserve.")
-                elif sum(tree_bytes(Path(p)) for p in budget["tracked_roots"]) > budget["maximum_retained_bytes"]:
+                elif used_bytes > budget["maximum_retained_bytes"]:
                     violation.append("Run output exceeded its registered storage budget.")
                 if violation:
                     os.killpg(proc.pid, signal.SIGTERM)
