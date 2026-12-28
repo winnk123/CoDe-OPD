@@ -15,8 +15,8 @@ Ensure the target partition has **≥ 200 GiB free disk space** (`df -h` — req
 ```bash
 df -h /data   # pick a partition with >= 200 GiB free
 cd /data      # or your workspace root
-git clone https://github.com/winnk123/CoDe-OPD.git
-cd CoDe-OPD
+git clone https://github.com/winnk123/Cov-OPSD.git
+cd Cov-OPSD
 ```
 
 ### Step 1: One-Shot Environment Installation (Python 3.12 + Java 11 + WebShop + FlashAttn + ModelScope)
@@ -155,7 +155,11 @@ TASK=alfworld bash scripts/run_cov_opsd_h200.sh
 # 4. Single-arm CLI dry-run via cord.launch:
 python3 -m cord.launch train --task webshop --method cov_opsd_adaptive --model Qwen/Qwen2.5-7B-Instruct --micro-batch-size 2 --dry-run
 
-# 5. Fast 4x RTX 4090D smoke test (GPUs 0-3 only, 2 steps per arm):
+# 5. 8x NVIDIA RTX PRO 6000 Blackwell (96GB GDDR7, PCIe 5.0, no NVLink) launcher (default TP=2; set TP=1 for PCIe throughput):
+DRY_RUN=1 bash scripts/run_cov_opsd_pro6000.sh
+MODELS_STR="Qwen/Qwen2.5-3B-Instruct" ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" bash scripts/run_cov_opsd_pro6000.sh
+
+# 6. Fast 4x RTX 4090D smoke test (GPUs 0-3 only, 2 steps per arm):
 bash scripts/smoke_test_cov_opsd_4090.sh
 ```
 

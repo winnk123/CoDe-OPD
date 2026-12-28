@@ -105,7 +105,11 @@ case "${TASK}" in
 esac
 
 # --- Hopper NVLink / NCCL / Java Runtime Setup ---
-unset NCCL_IB_DISABLE NCCL_P2P_DISABLE
+# Set KEEP_NCCL_ENV=1 (e.g., from PCIe/non-NVLink launchers like run_cov_opsd_pro6000.sh)
+# to preserve caller-provided NCCL_IB_DISABLE / NCCL_P2P_DISABLE settings.
+if [[ "${KEEP_NCCL_ENV:-0}" != "1" ]]; then
+  unset NCCL_IB_DISABLE NCCL_P2P_DISABLE
+fi
 export NCCL_CUMEM_ENABLE="${NCCL_CUMEM_ENABLE:-0}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
 if [[ -z "${JAVA_HOME:-}" && -n "${CONDA_PREFIX:-}" && -d "${CONDA_PREFIX}/lib/jvm" ]]; then
@@ -473,7 +477,8 @@ for model_name in "${MODELS[@]}"; do
   MODEL_SLUG="$(sanitize_model_slug "${model_name}")"
   MODEL_OUT_ROOT="${OUT_ROOT_BASE}/${MODEL_SLUG}_${TASK}_s${SEED}"
   HF_ROOT="${MODEL_OUT_ROOT}/hf_checkpoints"
-  BUNDLE="${MODEL_OUT_ROOT}/cov_opsd_h200_${MODEL_SLUG}_${TASK}_tp${M_TP}_s${SEED}_summary_bundle.tar.gz"
+  BUNDLE_PREFIX="${BUNDLE_PREFIX:-cov_opsd_h200}"
+  BUNDLE="${MODEL_OUT_ROOT}/${BUNDLE_PREFIX}_${MODEL_SLUG}_${TASK}_tp${M_TP}_s${SEED}_summary_bundle.tar.gz"
   LOCK_FILE="${MODEL_OUT_ROOT}/.archive_upload.lock"
 
   echo ""
