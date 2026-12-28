@@ -11,27 +11,20 @@
 #   - Default TP=2 strictly aligns with the official CORD Table 8 & 8x H200 protocol.
 #     For higher throughput on PCIe-only 3B runs (zero TP all-reduce overhead), you may override with TP=1.
 #
+# Default experiment locked to 2-arm WebShop 3B verification (TP=2, 8-GPU serial):
+#   TASK="webshop"
+#   MODELS_STR="Qwen/Qwen2.5-3B-Instruct"
+#   ARMS="cov_opsd_fixed cov_opsd_adaptive"
+#
 # Usage examples:
 #   # 1. Dry-run check (no GPUs touched):
 #   DRY_RUN=1 bash scripts/run_cov_opsd_pro6000.sh
 #
-#   # 2. 3B WebShop 3-arm comparison (official TP=2 alignment, ~9-13h/arm):
-#   MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-#   ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
+#   # 2. Default 2-arm run (WebShop 3B, TP=2, 8-GPU serial, ~19-27h total):
 #   bash scripts/run_cov_opsd_pro6000.sh
 #
-#   # 3. 3B WebShop throughput mode on PCIe (TP=1, 8 independent vLLM replicas, ~6-8.5h/arm):
-#   TP=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-#   ARMS="skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-#   bash scripts/run_cov_opsd_pro6000.sh
-#
-#   # 4. 2x4-GPU parallel mode (runs 2 arms concurrently on GPUs 0-3 & 4-7, TP=2):
-#   PARALLEL_2X4=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-#   ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-#   bash scripts/run_cov_opsd_pro6000.sh
-#
-#   # 5. 7B WebShop or ALFWorld (8x 96GB fits 7B without offload; 2x4 auto-enables offload):
-#   TASK=alfworld MODELS_STR="Qwen/Qwen2.5-7B-Instruct" bash scripts/run_cov_opsd_pro6000.sh
+#   # 3. Faster wall-clock 2x4-GPU parallel mode (GPUs 0-3 & 4-7 run both arms together, ~14-20h):
+#   PARALLEL_2X4=1 bash scripts/run_cov_opsd_pro6000.sh
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -45,7 +38,10 @@ export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-0}"
 export TORCH_NCCL_ASYNC_ERROR_HANDLING="${TORCH_NCCL_ASYNC_ERROR_HANDLING:-1}"
 export NCCL_ASYNC_ERROR_HANDLING="${NCCL_ASYNC_ERROR_HANDLING:-1}"
 
-# --- Dedicated RTX PRO 6000 (96GB x 8) output & project defaults ---
+# --- Dedicated RTX PRO 6000 (96GB x 8) locked 2-arm defaults ---
+export TASK="${TASK:-webshop}"
+export MODELS_STR="${MODELS_STR:-Qwen/Qwen2.5-3B-Instruct}"
+export ARMS="${ARMS:-cov_opsd_fixed cov_opsd_adaptive}"
 export GPUS="${GPUS:-8}"
 export PROJECT_NAME="${PROJECT_NAME:-cov-opsd-pro6000}"
 export OUT_ROOT_BASE="${OUT_ROOT_BASE:-${REPO_ROOT}/outputs/pro6000_cov_opsd}"

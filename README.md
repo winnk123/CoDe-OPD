@@ -60,8 +60,8 @@ export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
 # Option B: install into an already-activated Blackwell Python/venv (requires java >= 11 on PATH)
 # SKIP_CONDA=1 bash scripts/setup_env_h200.sh
 
-# Dry-run verification (no GPUs touched):
-DRY_RUN=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" ARMS="cov_opsd_fixed cov_opsd_adaptive" bash scripts/run_cov_opsd_pro6000.sh
+# Dry-run verification (no GPUs touched; defaults are locked to 3B WebShop: cov_opsd_fixed + cov_opsd_adaptive):
+DRY_RUN=1 bash scripts/run_cov_opsd_pro6000.sh
 ```
 *(Note: `run_cov_opsd_pro6000.sh` automatically verifies Blackwell `sm_120` support in PyTorch before launching. Building `flash-attn==2.8.3` from source requires `nvcc >= 12.8` if not preinstalled.)*
 
@@ -81,25 +81,11 @@ export HF_ENDPOINT="https://hf-mirror.com"
 export MODELSCOPE_API_TOKEN="<paste-token-here>"
 export MODELSCOPE_REPO="zcy12333/Cov-OPSD-WebShop-PRO6000-TP2"
 
-# Option A (Recommended 2-arm TP=2 run: 8-GPU serial, 32-row centering, ~19-27h total):
-MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-ARMS="cov_opsd_fixed cov_opsd_adaptive" \
+# Default run (locked to WebShop + Qwen2.5-3B-Instruct + cov_opsd_fixed & cov_opsd_adaptive, TP=2, 8-GPU serial, ~19-27h total):
 bash scripts/run_cov_opsd_pro6000.sh
 
-# Option B (Fastest 2-arm wall-clock: 2x4-GPU parallel on GPUs 0-3 & 4-7, TP=2, ~14-20h total):
-# PARALLEL_2X4=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-# ARMS="cov_opsd_fixed cov_opsd_adaptive" \
-# bash scripts/run_cov_opsd_pro6000.sh
-
-# Option C (Full 4-arm TP=2 aligned WebShop suite, ~36-50.5h serial / ~28-40h 2x4 parallel):
-# MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-# ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-# bash scripts/run_cov_opsd_pro6000.sh
-
-# Option D (All-in-one TP=1 PCIe throughput suite, ~23-32.5h for 4 arms — keep all compared arms on TP=1):
-# TP=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
-# ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
-# bash scripts/run_cov_opsd_pro6000.sh
+# Optional: faster wall-clock 2x4-GPU parallel mode (GPUs 0-3 & 4-7 run both arms simultaneously, TP=2, ~14-20h total):
+# PARALLEL_2X4=1 bash scripts/run_cov_opsd_pro6000.sh
 ```
 *(If host PCIe ACS hangs NCCL P2P, prepend `NCCL_P2P_DISABLE=1`. For ALFWorld, prepend `TASK=alfworld`.)*
 
@@ -112,7 +98,7 @@ tail -f outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/cov_opsd_fixed/r
 tail -f outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/cov_opsd_fixed/runs/train-*/run.log
 
 # Resume after interruption (verified completed arms are skipped automatically via RESUME_SKIP_DONE=1):
-MODELS_STR="Qwen/Qwen2.5-3B-Instruct" ARMS="cov_opsd_fixed cov_opsd_adaptive" bash scripts/run_cov_opsd_pro6000.sh
+bash scripts/run_cov_opsd_pro6000.sh
 
 # Retry only ModelScope upload:
 python scripts/export_hf_and_upload.py upload \
