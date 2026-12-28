@@ -1,12 +1,112 @@
-# CoDe-OPD & EP-RSI: Confidence-Decoupled On-Policy Self-Distillation & Entropy-Preserving Recursive Self-Improvement
+# Cov-OPSD: Conditional On-Policy Self-Distillation ("Distill the Difference")
 
-Clean, apples-to-apples codebase built on [`LvAoAo/CORD-release`](https://github.com/LvAoAo/CORD-release) (`verl` + `vLLM` + `WebShop` / `ALFWorld`) to evaluate:
-1. **Strictly Aligned Stage A (Wave 1, Official CORD Table 8 `TP=2` Hardware Profile)**: `pure_grpo`, `skillsd_cord`, `skillsd_code_local` (v1 local entropy projection), and `skillsd_code_causal` (v2 within-prompt causal trajectory entropy projection) under identical `Skill-SD` ($k_3$, $\lambda = 0.001$) supervision and frozen static skill bank.
-2. **EP-RSI (Dynamic Dual-Loop Recursive Self-Improvement)**: couples `Causal-Group CoDe-OPD` (inner loop) with contrastive novelty-driven skill evolution and exploration-weighted admission/pruning gating (outer loop, every 30 steps).
+Clean, apples-to-apples multi-turn Agentic RL + OPSD codebase built on [`LvAoAo/CORD-release`](https://github.com/LvAoAo/CORD-release) (`verl` + `vLLM` + `WebShop` / `ALFWorld`).
+
+- **Main method (`Cov-OPSD`)**: temperature-calibrated ($\tau = 2.5$) cross-state centering on action decision tokens (`cov_opsd_fixed`, `cov_opsd_adaptive` Scheme B RL-gated, `cov_opsd_partial`, `decision_mask_only`), keeping standard `Skill-SD` ($k_3$, $\lambda = 0.001$) on non-decision tokens.
+- **Historical baselines & ablations preserved**: `pure_grpo`, `pure_opsd`, `skillsd_base`, `skillsd_cord`, `skillsd_code_local` (CoDe v1), `skillsd_code_causal` (CoDe v2), `ep_rsi`, and `E01–E10`.
 
 ---
 
-## Turnkey Execution Runbook (8× H200 — Copy-Paste for Operator / AI Agent)
+## Turnkey Runbook: 8× NVIDIA RTX PRO 6000 Blackwell (96GB GDDR7, PCIe 5.0)
+
+Copy-paste **Steps 0 → 4** on a Linux **8× RTX PRO 6000 Blackwell (96GB, PCIe 5.0, no NVLink)** server. Every step is idempotent, runs preflight checks before touching training, and **automatically evaluates (`500×4`), exports HF weights (`Step 60 & 150`), packs `metrics.jsonl + evaluation/traces/*.jsonl`, and uploads to ModelScope after each completed arm**.
+
+### Hardware Profile (`scripts/run_cov_opsd_pro6000.sh`)
+
+| Setting | 3B (`Qwen2.5-3B-Instruct`) | 7B (`Qwen2.5-7B-Instruct`) | Notes |
+| --- | :---: | :---: | --- |
+| Default `TP` | **`2`** (override `TP=1` allowed) | **`2`** (`TP_7B=4` allowed) | `TP=2` aligns strictly with official `CORD` & 8×H200 baselines |
+| `MICRO_BS` / `LOGPROB_MICRO_BS` | `4` / `8` | `2` / `4` | Per-GPU micro-batch; 8-GPU serial gives 32 rows/centering step |
+| `GPU_MEM_UTIL` | `0.55` | `0.50` | Tuned for 96GB GDDR7 VRAM |
+| FSDP Param / Optim Offload | `0` / `0` (8-GPU & `2×4`) | `0` / `0` (8-GPU), auto `1` / `1` (`2×4`) | Zero offload overhead on 8×96GB |
+| PCIe / Blackwell NCCL | `NCCL_IB_DISABLE=1`, `NCCL_CUMEM_ENABLE=0` | Same | `verl` already sets `disable_custom_all_reduce=True`; set `NCCL_P2P_DISABLE=1` if host ACS hangs P2P |
+| Expected Wall-Clock (WebShop, 150 steps + `500×4` eval) | **8-GPU serial `TP=2`**: `pure_grpo` `7.5–10h`, `skillsd/cov_opsd` `9.5–13.5h`/arm<br>**2 arms (`fixed + adaptive`)**: `19–27h` serial / `14–20h` (`PARALLEL_2X4=1`)<br>**`TP=1` throughput**: `6–8.5h`/arm | **8-GPU serial `TP=2`**: `18–26h`/arm | Conservative estimates accounting for 1.60 TB/s GDDR7 bandwidth & PCIe 5.0 |
+
+### Step 0: Disk & Repository Setup
+Ensure the target disk has **≥ 250 GiB free** (`df -h` — 64 GiB safety reserve + FSDP checkpoints + merged HF exports):
+```bash
+df -h /data
+cd /data
+git clone https://github.com/winnk123/Cov-OPSD.git
+cd Cov-OPSD
+```
+
+### Step 1: Environment Check & Installation (Python 3.12 + PyTorch ≥ 2.8 `sm_120` + Java 11 + WebShop)
+```bash
+# Option A: create/reuse conda env 'cord'
+bash scripts/setup_env_h200.sh
+conda activate cord
+export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
+
+# Option B: install into an already-activated Blackwell Python/venv (requires java >= 11 on PATH)
+# SKIP_CONDA=1 bash scripts/setup_env_h200.sh
+
+# Dry-run verification (no GPUs touched):
+DRY_RUN=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" ARMS="cov_opsd_fixed cov_opsd_adaptive" bash scripts/run_cov_opsd_pro6000.sh
+```
+*(Note: `run_cov_opsd_pro6000.sh` automatically checks that PyTorch supports Blackwell `sm_120` before starting. If `flash-attn==2.8.3` is not preinstalled in the container image, building from source requires `nvcc >= 12.8`.)*
+
+### Step 2: Launch on 8× RTX PRO 6000 Inside `tmux` (Per-Arm Auto-Eval & ModelScope Upload)
+```bash
+tmux new -s cov_opsd_pro6000
+cd /data/Cov-OPSD
+conda activate cord
+export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
+
+# Share one HuggingFace cache across all arms (preserved by cord/launch.py; avoids re-downloading per arm).
+# Or point MODELS_STR directly to a pre-downloaded local model directory.
+export HF_HOME="/data/hf_cache"
+# Optional for Mainland China servers:
+export HF_ENDPOINT="https://hf-mirror.com"
+
+# Auto-upload after EVERY completed arm (summary bundle incl. evaluation/traces/*.jsonl + Step 60/150 HF weights):
+# (Never commit tokens; auto-creates private ModelScope repo if missing.)
+export MODELSCOPE_API_TOKEN="<paste-token-here>"
+export MODELSCOPE_REPO="zcy12333/Cov-OPSD-WebShop-PRO6000-TP2"
+
+# Option A (Recommended for 2-arm TP=2 verification: 8-GPU serial, 32-row centering, ~19-27h total):
+MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
+ARMS="cov_opsd_fixed cov_opsd_adaptive" \
+bash scripts/run_cov_opsd_pro6000.sh
+
+# Option B (Fastest 2-arm wall-clock: 2x4-GPU parallel on GPUs 0-3 & 4-7, TP=2, ~14-20h total):
+# PARALLEL_2X4=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
+# ARMS="cov_opsd_fixed cov_opsd_adaptive" \
+# bash scripts/run_cov_opsd_pro6000.sh
+
+# Option C (Full 4-arm TP=2 aligned WebShop suite, ~36-50.5h serial / ~28-40h 2x4 parallel):
+# MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
+# ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
+# bash scripts/run_cov_opsd_pro6000.sh
+
+# Option D (All-in-one TP=1 PCIe throughput suite, ~23-32.5h for 4 arms — keep all compared arms on TP=1):
+# TP=1 MODELS_STR="Qwen/Qwen2.5-3B-Instruct" \
+# ARMS="pure_grpo skillsd_base cov_opsd_fixed cov_opsd_adaptive" \
+# bash scripts/run_cov_opsd_pro6000.sh
+```
+*(If your host has PCIe ACS enabled and NCCL P2P hangs at initialization, prepend `NCCL_P2P_DISABLE=1` to the launch command. For ALFWorld, prepend `TASK=alfworld`.)*
+
+### Step 3: Live Monitoring & Manual Re-Upload Recovery
+```bash
+# Watch per-step metrics (check actor/grad_norm, actor/cov_opsd_cond_loss, actor/cov_opsd_alpha, val/success_rate):
+tail -f outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/cov_opsd_fixed/runs/train-*/metrics.jsonl
+
+# Watch full training log (or slot_A_*.log / slot_B_*.log in PARALLEL_2X4=1 mode):
+tail -f outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/cov_opsd_fixed/runs/train-*/run.log
+
+# Resume after interruption (completed & verified arms are skipped automatically when RESUME_SKIP_DONE=1):
+MODELS_STR="Qwen/Qwen2.5-3B-Instruct" ARMS="cov_opsd_fixed cov_opsd_adaptive" bash scripts/run_cov_opsd_pro6000.sh
+
+# Retry only ModelScope upload if a network glitch happened after training finished:
+python scripts/export_hf_and_upload.py upload \
+  --repo-id "${MODELSCOPE_REPO}" \
+  --bundle outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/cov_opsd_pro6000_qwen2.5-3b-instruct_webshop_tp2_s0_summary_bundle.tar.gz \
+  --hf-root outputs/pro6000_cov_opsd/qwen2.5-3b-instruct_webshop_s0/hf_checkpoints
+```
+
+---
+
+## Turnkey Execution Runbook (8× H200 — Historical Stage A & CoDe / EP-RSI)
 
 Follow **Steps 0 → 4** in order on a Linux 8× H200 (141GB) server. Every step is idempotent and fails fast if anything is missing.
 
@@ -42,7 +142,7 @@ export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
 
 ```bash
 tmux new -s code_opd_tp2
-cd /data/CoDe-OPD
+cd /data/Cov-OPSD
 conda activate cord
 export JAVA_HOME="${CONDA_PREFIX}/lib/jvm"
 
@@ -136,7 +236,7 @@ tail -f outputs/h200_stage_a_tp2_webshop_s0/skillsd_code_causal/runs/train-*/run
 # 1. Dry-run both models (3B & 7B) x all default arms without touching GPUs:
 DRY_RUN=1 bash scripts/run_cov_opsd_h200.sh
 
-# 2. Launch 2-model H200 suite on WebShop (default ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_adaptive cov_opsd_partial"):
+# 2. Launch 2-model H200 suite on WebShop (default ARMS="pure_grpo pure_opsd skillsd_base cov_opsd_fixed cov_opsd_adaptive"):
 bash scripts/run_cov_opsd_h200.sh
 
 # 2b. Optional 2x4-GPU parallel mode on 8x H200 (runs arms in pairs on GPUs 0-3 & 4-7, TP=2, auto-offload for 7B):
