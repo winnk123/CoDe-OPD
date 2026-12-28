@@ -435,14 +435,15 @@ run_one_arm() {
     echo ">>> [ARCHIVE] Packaging summary bundle for ${MODEL_SLUG} after ${method}..."
     (
       cd "${MODEL_OUT_ROOT}"
-      find . -maxdepth 6 \( \
+      find . -maxdepth 7 \( \
         -name "metrics.jsonl" -o \
         -name "summary.json" -o \
         -name "per_pass.json" -o \
         -name "config.json" -o \
         -name "command.txt" -o \
         -name "provenance.json" -o \
-        -name "run.log" \
+        -name "run.log" -o \
+        -path "*/evaluation/traces/*.jsonl" \
       \) -print0 | tar --null -czf "${BUNDLE}.tmp" --files-from=-
       mv -f "${BUNDLE}.tmp" "${BUNDLE}"
     )

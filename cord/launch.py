@@ -339,11 +339,23 @@ def runtime_env(output, run_dir=None):
     env = os.environ.copy()
     runtime = output / ".runtime"
     temporary, ray_tmpdir = _runtime_dirs(output)
+    # Respect caller-provided HF_HOME / cache paths so multi-arm runs share one
+    # local HuggingFace download cache instead of re-downloading per arm.
+    hf_home = Path(env["HF_HOME"]).expanduser() if env.get("HF_HOME", "").strip() else (runtime / "huggingface")
+    hf_hub = Path(env["HF_HUB_CACHE"]).expanduser() if env.get("HF_HUB_CACHE", "").strip() else (hf_home / "hub")
+    hf_datasets = (
+        Path(env["HF_DATASETS_CACHE"]).expanduser()
+        if env.get("HF_DATASETS_CACHE", "").strip()
+        else (hf_home / "datasets")
+    )
+    transformers_cache = (
+        Path(env["TRANSFORMERS_CACHE"]).expanduser() if env.get("TRANSFORMERS_CACHE", "").strip() else hf_hub
+    )
     paths = {
-        "HF_HOME": runtime / "huggingface",
-        "HF_HUB_CACHE": runtime / "huggingface/hub",
-        "HF_DATASETS_CACHE": runtime / "huggingface/datasets",
-        "TRANSFORMERS_CACHE": runtime / "huggingface/hub",
+        "HF_HOME": hf_home,
+        "HF_HUB_CACHE": hf_hub,
+        "HF_DATASETS_CACHE": hf_datasets,
+        "TRANSFORMERS_CACHE": transformers_cache,
         "XDG_CACHE_HOME": runtime / "cache",
         "TORCH_HOME": runtime / "torch",
         "TORCHINDUCTOR_CACHE_DIR": runtime / "torchinductor",
