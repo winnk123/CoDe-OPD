@@ -78,9 +78,9 @@ export HF_HOME="/data/hf_cache"
 export HF_ENDPOINT="https://hf-mirror.com"
 
 # Auto-upload after EVERY completed arm (summary bundle incl. evaluation/traces/*.jsonl + Step 60/150 HF weights):
-# MODELSCOPE_REPO defaults to zcy12333/Cov-OPSD-WebShop-PRO6000-TP2 inside run_cov_opsd_pro6000.sh (overrideable).
+# MODELSCOPE_REPO defaults to zcy12333/CoDe-OPD-StageA-WebShop inside run_cov_opsd_pro6000.sh (overrideable).
 export MODELSCOPE_API_TOKEN="<paste-token-here>"
-export MODELSCOPE_REPO="zcy12333/Cov-OPSD-WebShop-PRO6000-TP2"
+export MODELSCOPE_REPO="zcy12333/CoDe-OPD-StageA-WebShop"
 
 # Default run (locked to WebShop + Qwen2.5-3B-Instruct + cov_opsd_fixed & cov_opsd_adaptive, TP=2, 8-GPU serial, ~19-27h total):
 bash scripts/run_cov_opsd_pro6000.sh

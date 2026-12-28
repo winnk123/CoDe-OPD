@@ -46,7 +46,7 @@ export GPUS="${GPUS:-8}"
 export PROJECT_NAME="${PROJECT_NAME:-cov-opsd-pro6000}"
 export OUT_ROOT_BASE="${OUT_ROOT_BASE:-${REPO_ROOT}/outputs/pro6000_cov_opsd}"
 export BUNDLE_PREFIX="${BUNDLE_PREFIX:-cov_opsd_pro6000}"
-export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/Cov-OPSD-WebShop-PRO6000-TP2}"
+export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/CoDe-OPD-StageA-WebShop}"
 
 # --- 96GB GDDR7 VRAM-tuned per-tier defaults (strictly aligned TP=2 by default) ---
 # 3B (num_key_value_heads=2): fits comfortably in 96GB with no offload (both 8-GPU and 2x4).
