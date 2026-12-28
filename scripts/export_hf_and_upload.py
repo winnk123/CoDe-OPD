@@ -195,7 +195,7 @@ def main():
     m.add_argument("--out-dir", type=Path, required=True)
 
     u = sub.add_parser("upload", help="Upload summary bundle and/or HF checkpoints to ModelScope.")
-    u.add_argument("--repo-id", required=True, help="ModelScope repo id, e.g. zcy12333/CoDe-OPD-StageA-WebShop")
+    u.add_argument("--repo-id", required=True, help="ModelScope repo id, e.g. zcy12333/Cov-OPSD-WebShop-PRO6000-TP2")
     u.add_argument("--bundle", type=Path, default=None)
     u.add_argument("--hf-root", type=Path, default=None)
     u.add_argument("--public", action="store_true", help="Create public repo (default: private).")

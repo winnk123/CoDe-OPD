@@ -46,6 +46,7 @@ export GPUS="${GPUS:-8}"
 export PROJECT_NAME="${PROJECT_NAME:-cov-opsd-pro6000}"
 export OUT_ROOT_BASE="${OUT_ROOT_BASE:-${REPO_ROOT}/outputs/pro6000_cov_opsd}"
 export BUNDLE_PREFIX="${BUNDLE_PREFIX:-cov_opsd_pro6000}"
+export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/Cov-OPSD-WebShop-PRO6000-TP2}"
 
 # --- 96GB GDDR7 VRAM-tuned per-tier defaults (strictly aligned TP=2 by default) ---
 # 3B (num_key_value_heads=2): fits comfortably in 96GB with no offload (both 8-GPU and 2x4).
@@ -94,6 +95,7 @@ echo " Cov-OPSD — 8x RTX PRO 6000 Blackwell (96GB, PCIe 5.0) Profile"
 echo " NCCL_IB_DISABLE=${NCCL_IB_DISABLE} | NCCL_P2P_DISABLE=${NCCL_P2P_DISABLE} | NCCL_CUMEM_ENABLE=${NCCL_CUMEM_ENABLE}"
 echo " 3B: TP=${TP_3B} MICRO_BS=${MICRO_BS_3B} LOGPROB_BS=${LOGPROB_MICRO_BS_3B} MEM=${GPU_MEM_UTIL_3B}"
 echo " 7B: TP=${TP_7B} MICRO_BS=${MICRO_BS_7B} LOGPROB_BS=${LOGPROB_MICRO_BS_7B} MEM=${GPU_MEM_UTIL_7B}"
+echo " MODELSCOPE_REPO=${MODELSCOPE_REPO} (token_set=$( [[ -n "${MODELSCOPE_API_TOKEN:-}" ]] && echo yes || echo no ))"
 echo "============================================================"
 
 exec bash "${REPO_ROOT}/scripts/run_cov_opsd_h200.sh" "$@"

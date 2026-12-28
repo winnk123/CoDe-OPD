@@ -78,6 +78,7 @@ export HF_HOME="/data/hf_cache"
 export HF_ENDPOINT="https://hf-mirror.com"
 
 # Auto-upload after EVERY completed arm (summary bundle incl. evaluation/traces/*.jsonl + Step 60/150 HF weights):
+# MODELSCOPE_REPO defaults to zcy12333/Cov-OPSD-WebShop-PRO6000-TP2 inside run_cov_opsd_pro6000.sh (overrideable).
 export MODELSCOPE_API_TOKEN="<paste-token-here>"
 export MODELSCOPE_REPO="zcy12333/Cov-OPSD-WebShop-PRO6000-TP2"
 
