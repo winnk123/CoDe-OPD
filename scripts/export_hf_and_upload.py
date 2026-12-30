@@ -137,12 +137,18 @@ def resolve_modelscope_token() -> str:
     return (os.environ.get("MODELSCOPE_API_TOKEN") or os.environ.get("MODELSCOPE_TOKEN") or "").strip()
 
 
+def _join_repo_path(*parts: str) -> str:
+    return "/".join(p.strip("/") for p in parts if p and p.strip("/"))
+
+
 def upload_to_modelscope(
     repo_id: str,
     token: str,
     bundle_path: Path | None = None,
     hf_root: Path | None = None,
     hf_dir: Path | None = None,
+    repo_subdir: str = "",
+    bundle_subdir: str = "",
     private: bool = True,
     max_attempts: int = 3,
     commit_message: str | None = None,
@@ -153,6 +159,9 @@ def upload_to_modelscope(
     api = HubApi()
     api.login(token)
 
+    rsub = repo_subdir.strip("/")
+    bsub = bundle_subdir.strip("/")
+
     visibility = 1 if private else 5  # ModelVisibility.PRIVATE=1, PUBLIC=5
     try:
         api.create_model(model_id=repo_id, visibility=visibility)
@@ -162,28 +171,29 @@ def upload_to_modelscope(
 
     if bundle_path is not None and bundle_path.is_file():
         msg = commit_message or f"Upload {bundle_path.name}"
-        print(f"[modelscope] Uploading summary bundle: {bundle_path.name} -> {repo_id}")
+        bundle_repo_path = _join_repo_path(rsub, bsub, bundle_path.name)
+        print(f"[modelscope] Uploading summary bundle: {bundle_path.name} -> {repo_id}/{bundle_repo_path}")
         _retry_upload(
-            lambda: api.upload_file(
+            lambda p_repo=bundle_repo_path, m=msg: api.upload_file(
                 path_or_fileobj=str(bundle_path),
-                path_in_repo=bundle_path.name,
+                path_in_repo=p_repo,
                 repo_id=repo_id,
                 repo_type="model",
                 token=token,
-                commit_message=msg,
+                commit_message=m,
             ),
             label=f"bundle {bundle_path.name}",
             max_attempts=max_attempts,
         )
 
-    repo_tag = hashlib.sha256(repo_id.encode()).hexdigest()[:10]
+    repo_tag = hashlib.sha256(f"{repo_id}/{rsub}".encode()).hexdigest()[:10]
 
     if hf_dir is not None and hf_dir.is_dir():
         marker = hf_dir / f".uploaded_{repo_tag}"
         if marker.is_file():
             print(f"[modelscope] Skipping already-uploaded HF checkpoint: {hf_dir.name}")
         else:
-            path_in_repo = f"hf_exports/{hf_dir.name}"
+            path_in_repo = _join_repo_path(rsub, "hf_exports", hf_dir.name)
             msg = commit_message or f"Upload HF checkpoint {hf_dir.name}"
             print(f"[modelscope] Uploading single HF checkpoint folder: {hf_dir.name} -> {repo_id}/{path_in_repo}")
             _retry_upload(
@@ -198,7 +208,7 @@ def upload_to_modelscope(
                 label=f"folder {hf_dir.name}",
                 max_attempts=max_attempts,
             )
-            marker.write_text(f"{repo_id}\n")
+            marker.write_text(f"{repo_id}/{rsub}\n")
 
     if hf_root is not None and hf_root.is_dir():
         for ckpt_dir in sorted(p for p in hf_root.iterdir() if p.is_dir() and not p.name.endswith(".tmp")):
@@ -206,12 +216,13 @@ def upload_to_modelscope(
             if marker.is_file():
                 print(f"[modelscope] Skipping already-uploaded HF checkpoint: {ckpt_dir.name}")
                 continue
-            print(f"[modelscope] Uploading HF checkpoint folder: {ckpt_dir.name} -> {repo_id}/{ckpt_dir.name}")
+            path_in_repo = _join_repo_path(rsub, "hf_exports", ckpt_dir.name)
+            print(f"[modelscope] Uploading HF checkpoint folder: {ckpt_dir.name} -> {repo_id}/{path_in_repo}")
             _retry_upload(
-                lambda d=ckpt_dir: api.upload_folder(
+                lambda d=ckpt_dir, p_repo=path_in_repo: api.upload_folder(
                     repo_id=repo_id,
                     folder_path=str(d),
-                    path_in_repo=d.name,
+                    path_in_repo=p_repo,
                     repo_type="model",
                     token=token,
                     commit_message=f"Upload HF checkpoint {d.name}",
@@ -219,7 +230,7 @@ def upload_to_modelscope(
                 label=f"folder {ckpt_dir.name}",
                 max_attempts=max_attempts,
             )
-            marker.write_text(f"{repo_id}\n")
+            marker.write_text(f"{repo_id}/{rsub}\n")
     print(f"[modelscope] Upload complete: https://modelscope.cn/models/{repo_id}")
 
 
@@ -319,7 +330,17 @@ def main():
         "--hf-dir",
         type=Path,
         default=None,
-        help="Upload a single merged HF checkpoint directory to hf_exports/<basename>/ on the target repo.",
+        help="Upload a single merged HF checkpoint directory to [<repo-subdir>/]hf_exports/<basename>/.",
+    )
+    u.add_argument(
+        "--repo-subdir",
+        default="",
+        help="Optional top-level subdirectory inside the ModelScope repo to isolate uploads.",
+    )
+    u.add_argument(
+        "--bundle-subdir",
+        default="",
+        help="Optional subdirectory under --repo-subdir for bundle files (e.g. 'live' or 'bundles').",
     )
     u.add_argument("--commit-message", default=None, help="Optional custom commit message for bundle or --hf-dir upload.")
     u.add_argument("--public", action="store_true", help="Create public repo (default: private).")
@@ -349,6 +370,8 @@ def main():
             bundle_path=args.bundle.resolve() if args.bundle else None,
             hf_root=args.hf_root.resolve() if args.hf_root else None,
             hf_dir=args.hf_dir.resolve() if args.hf_dir else None,
+            repo_subdir=args.repo_subdir,
+            bundle_subdir=args.bundle_subdir,
             private=not args.public,
             commit_message=args.commit_message,
         )

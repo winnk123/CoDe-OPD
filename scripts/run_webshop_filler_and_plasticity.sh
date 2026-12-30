@@ -42,6 +42,7 @@ Defaults (zero-env bare execution):
   TEST_FREQ=10                    (val 128 fixed goals T=0.0; final eval 500x4 T=0.4)
   SEED=0
   MODELSCOPE_REPO=zcy12333/CoDe-OPD-StageA-WebShop
+  MODELSCOPE_SUBDIR=webshop_filler_plasticity_3b_s0  (isolated remote subtree: {live,bundles,hf_exports}/)
   MODELSCOPE_API_TOKEN / MODELSCOPE_TOKEN  (either env var accepted for upload/download)
   LIVE_UPLOAD=1                   (1=periodic live sync during training; 0=disable)
   LIVE_UPLOAD_INTERVAL=600        (live sync interval in seconds; default 600s = 10 min)
@@ -114,6 +115,7 @@ export EXPORT_STEPS_ARM2="${EXPORT_STEPS_ARM2:-30 60 90}"
 # --- Upload Target & Execution Flags ---
 export MODELSCOPE_API_TOKEN="${MODELSCOPE_API_TOKEN:-${MODELSCOPE_TOKEN:-}}"
 export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/CoDe-OPD-StageA-WebShop}"
+export MODELSCOPE_SUBDIR="${MODELSCOPE_SUBDIR:-webshop_filler_plasticity_3b_s${SEED}}"
 export LIVE_UPLOAD="${LIVE_UPLOAD:-1}"
 export LIVE_UPLOAD_INTERVAL="${LIVE_UPLOAD_INTERVAL:-600}"
 export LIVE_UPLOAD_CKPTS="${LIVE_UPLOAD_CKPTS:-1}"
@@ -239,7 +241,7 @@ echo "ARM 2            : arm2_s60_to_grpo | model=${ARM2_S60_MODEL_PATH:-<auto-d
 echo "SEED / TEST_FREQ : ${SEED} / ${TEST_FREQ} (val=${VAL_BATCH_SIZE}, final eval=500x4 T=0.4)"
 echo "HF_HOME          : ${HF_HOME}"
 echo "MODELSCOPE_CACHE : ${MODELSCOPE_CACHE}"
-echo "MODELSCOPE_REPO  : ${MODELSCOPE_REPO} (token_set=$( [[ -n "${MODELSCOPE_API_TOKEN:-}" ]] && echo yes || echo no ))"
+echo "MODELSCOPE_REPO  : ${MODELSCOPE_REPO}${MODELSCOPE_SUBDIR:+/${MODELSCOPE_SUBDIR}} (token_set=$( [[ -n "${MODELSCOPE_API_TOKEN:-}" ]] && echo yes || echo no ))"
 echo "LIVE_UPLOAD      : LIVE_UPLOAD=${LIVE_UPLOAD} (interval=${LIVE_UPLOAD_INTERVAL}s, ckpts=${LIVE_UPLOAD_CKPTS})"
 echo "OUT_ROOT         : ${OUT_ROOT}"
 echo "DRY_RUN          : ${DRY_RUN}"
@@ -457,9 +459,11 @@ PYEOF
   fi
   mv -f "${live_bundle}.tmp" "${live_bundle}"
 
-  echo "[live_upload] $(date -u +%FT%TZ) Uploading live records for ${arm} -> ${MODELSCOPE_REPO} ($(basename "${live_bundle}"))"
+  echo "[live_upload] $(date -u +%FT%TZ) Uploading live records for ${arm} -> ${MODELSCOPE_REPO}/${MODELSCOPE_SUBDIR}/live/$(basename "${live_bundle}")"
   if "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" upload \
       --repo-id "${MODELSCOPE_REPO}" \
+      --repo-subdir "${MODELSCOPE_SUBDIR}" \
+      --bundle-subdir "live" \
       --bundle "${live_bundle}" \
       --commit-message "Live sync ${arm} records"; then
     printf '%s' "${fp}" > "${state_file}"
@@ -537,10 +541,11 @@ _live_upload_ckpts_once() {
       mv "${tmp_hf_dir}" "${out_hf_dir}"
     fi
 
-    echo "[live_upload] $(date -u +%FT%TZ) Uploading single HF checkpoint ${ckpt_name} -> ${MODELSCOPE_REPO}/hf_exports/${ckpt_name}"
+    echo "[live_upload] $(date -u +%FT%TZ) Uploading single HF checkpoint ${ckpt_name} -> ${MODELSCOPE_REPO}/${MODELSCOPE_SUBDIR}/hf_exports/${ckpt_name}"
     local up_rc=0
     "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" upload \
       --repo-id "${MODELSCOPE_REPO}" \
+      --repo-subdir "${MODELSCOPE_SUBDIR}" \
       --hf-dir "${out_hf_dir}" \
       --commit-message "Live sync ${arm} step ${step} HF checkpoint" &
     _child_pid=$!
@@ -759,8 +764,13 @@ run_arm() {
 
   if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
     echo ""
-    echo ">>> [UPLOAD] Uploading ${arm} bundle + remaining merged HF checkpoints -> ${MODELSCOPE_REPO}..."
-    local upload_args=(--repo-id "${MODELSCOPE_REPO}" --bundle "${bundle}")
+    echo ">>> [UPLOAD] Uploading ${arm} bundle + remaining merged HF checkpoints -> ${MODELSCOPE_REPO}/${MODELSCOPE_SUBDIR}/ ..."
+    local upload_args=(
+      --repo-id "${MODELSCOPE_REPO}"
+      --repo-subdir "${MODELSCOPE_SUBDIR}"
+      --bundle-subdir "bundles"
+      --bundle "${bundle}"
+    )
     if [[ -d "${HF_ROOT}" ]]; then
       upload_args+=(--hf-root "${HF_ROOT}")
     fi
@@ -781,6 +791,6 @@ if [[ "${DRY_RUN}" == "1" ]]; then
 else
   echo " ALL ARMS COMPLETED & VERIFIED (${ARMS})!"
   echo " Output root: ${OUT_ROOT}"
-  echo " ModelScope target: ${MODELSCOPE_REPO}"
+  echo " ModelScope target: ${MODELSCOPE_REPO}${MODELSCOPE_SUBDIR:+/${MODELSCOPE_SUBDIR}}"
 fi
 echo "============================================================"

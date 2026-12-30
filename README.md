@@ -120,6 +120,8 @@ bash scripts/run_webshop_filler_and_plasticity.sh
 # Manual ModelScope upload retry (default --repo-id is zcy12333/CoDe-OPD-StageA-WebShop):
 python scripts/export_hf_and_upload.py upload \
   --repo-id zcy12333/CoDe-OPD-StageA-WebShop \
+  --repo-subdir webshop_filler_plasticity_3b_s0 \
+  --bundle-subdir bundles \
   --bundle outputs/webshop_filler_plasticity/qwen2.5-3b-instruct_webshop_s0/webshop_3b_grpo_opsd_filler_s0_summary_bundle.tar.gz \
   --hf-root outputs/webshop_filler_plasticity/qwen2.5-3b-instruct_webshop_s0/hf_checkpoints
 ```
@@ -128,13 +130,29 @@ python scripts/export_hf_and_upload.py upload \
 
 ## Deliverables Verified & Uploaded Per Arm
 
-Every arm passes `scripts/verify_deliverables.py` and uploads to **`zcy12333/CoDe-OPD-StageA-WebShop`**:
-1. **Periodic live records & HF checkpoints during training**:
-   - Non-blocking single-threaded background sync every `LIVE_UPLOAD_INTERVAL` seconds (`600s` default, `LIVE_UPLOAD=1`, `LIVE_UPLOAD_CKPTS=1`): uploads `webshop_3b_<arm>_s0_live_records.tar.gz` (skipping unchanged snapshots) and serially CPU-merges (`CUDA_VISIBLE_DEVICES=""`) & uploads each completed checkpoint step (`hf_exports/webshop_3b_<arm>_s0_step_<N>/`) once `latest_checkpointed_iteration.txt` and all 8 FSDP rank shards are present. Logs to `<arm>/live_upload.log` without interrupting training; already-uploaded steps are skipped at arm completion.
-2. **Per-arm final summary bundle (`webshop_3b_<arm>_s0_summary_bundle.tar.gz`)**:
+All uploads are isolated under **`zcy12333/CoDe-OPD-StageA-WebShop/webshop_filler_plasticity_3b_s0/`** (`MODELSCOPE_SUBDIR=webshop_filler_plasticity_3b_s${SEED}`) so they never mix with previous Stage A files at the repository root:
+
+```text
+zcy12333/CoDe-OPD-StageA-WebShop/
+└── webshop_filler_plasticity_3b_s0/
+    ├── live/
+    │   ├── webshop_3b_grpo_opsd_filler_s0_live_records.tar.gz
+    │   └── webshop_3b_arm2_s60_to_grpo_s0_live_records.tar.gz
+    ├── bundles/
+    │   ├── webshop_3b_grpo_opsd_filler_s0_summary_bundle.tar.gz
+    │   └── webshop_3b_arm2_s60_to_grpo_s0_summary_bundle.tar.gz
+    └── hf_exports/
+        ├── webshop_3b_grpo_opsd_filler_s0_step_{30,60,90,120,150}/
+        └── webshop_3b_arm2_s60_to_grpo_s0_step_{30,60,90}/
+```
+
+Every arm passes `scripts/verify_deliverables.py`:
+1. **Periodic live records & HF checkpoints (`live/` and `hf_exports/`)**:
+   - Non-blocking single-threaded background sync every `LIVE_UPLOAD_INTERVAL` seconds (`600s` default, `LIVE_UPLOAD=1`, `LIVE_UPLOAD_CKPTS=1`): uploads `live/webshop_3b_<arm>_s0_live_records.tar.gz` (skipping unchanged snapshots) and serially CPU-merges (`CUDA_VISIBLE_DEVICES=""`) & uploads each completed checkpoint step to `hf_exports/webshop_3b_<arm>_s0_step_<N>/` once `latest_checkpointed_iteration.txt` and all 8 FSDP rank shards are present. Logs to `<arm>/live_upload.log` without interrupting training; already-uploaded steps are skipped at arm completion via the shared `(repo_id, repo_subdir)` marker.
+2. **Per-arm final summary bundle (`bundles/webshop_3b_<arm>_s0_summary_bundle.tar.gz`)**:
    - `runs/train-*/metrics.jsonl`, `config.json`, `command.txt`, `provenance.json`, `run.log`
    - `runs/evaluate-*/evaluation/{summary.json,per_pass.json,traces/*.jsonl}` (`500` goals × `4` passes, `T=0.4`)
-3. **Merged HF bf16 `safetensors` checkpoints (`hf_checkpoints/`)**:
+3. **Merged HF bf16 `safetensors` checkpoints (`hf_exports/`)**:
    - `grpo_opsd_filler`: `webshop_3b_grpo_opsd_filler_s0_step_{30,60,90,120,150}`
    - `arm2_s60_to_grpo`: `webshop_3b_arm2_s60_to_grpo_s0_step_{30,60,90}` (corresponding to total steps `90/120/150`)
 

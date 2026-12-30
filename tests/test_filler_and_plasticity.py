@@ -433,7 +433,7 @@ def test_5_bare_zero_env_dry_run_launcher():
     assert "ARMS             : grpo_opsd_filler arm2_s60_to_grpo" in out
     assert "GPUS=8 | TP=1 | MICRO_BS=4 | LOGPROB_BS=8 | MEM=0.55" in out
     assert "param_offload=0, optimizer_offload=0" in out
-    assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop" in out
+    assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop/webshop_filler_plasticity_3b_s0" in out
     assert "LIVE_UPLOAD=1 (interval=600s, ckpts=1)" in out
     assert '"+algorithm.cord.teacher_skill_mode": "filler"' in out
     assert '"trainer.resume_mode": "disable"' in out
@@ -475,7 +475,7 @@ def test_6_live_upload_token_compat_and_watcher_lifecycle():
     clean_env["MODELSCOPE_TOKEN"] = "tok_compat_check"
     proc_tok = subprocess.run(["bash", str(launcher)], cwd=str(ROOT), env=clean_env, capture_output=True, text=True)
     assert proc_tok.returncode == 0
-    assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop (token_set=yes)" in proc_tok.stdout
+    assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop/webshop_filler_plasticity_3b_s0 (token_set=yes)" in proc_tok.stdout
     assert "LIVE_UPLOAD=1 (interval=600s, ckpts=1)" in proc_tok.stdout
 
     # (b) End-to-end live watcher test with stub uploader script (zero network calls)
@@ -551,6 +551,8 @@ echo "ORPHAN_ALIVE=0"
             argv = rec["argv"]
             assert argv[0] == "upload"
             assert "--repo-id" in argv and argv[argv.index("--repo-id") + 1] == "zcy12333/CoDe-OPD-StageA-WebShop"
+            assert "--repo-subdir" in argv and argv[argv.index("--repo-subdir") + 1] == "webshop_filler_plasticity_3b_s0"
+            assert "--bundle-subdir" in argv and argv[argv.index("--bundle-subdir") + 1] == "live"
             assert "--commit-message" in argv and argv[argv.index("--commit-message") + 1] == "Live sync grpo_opsd_filler records"
             assert "--hf-root" not in argv, "Live sync MUST omit --hf-root to avoid HF checkpoint contention"
 
@@ -665,6 +667,8 @@ echo "ORPHAN_ALIVE=0"
 
         assert upload_call["argv"][0] == "upload"
         assert upload_call["token"] == "stub_ckpt_tok"
+        assert "--repo-subdir" in upload_call["argv"]
+        assert upload_call["argv"][upload_call["argv"].index("--repo-subdir") + 1] == "webshop_filler_plasticity_3b_s0"
         assert "--hf-dir" in upload_call["argv"]
         assert "--hf-root" not in upload_call["argv"]
         uploaded_dir = Path(upload_call["argv"][upload_call["argv"].index("--hf-dir") + 1])
@@ -674,3 +678,86 @@ echo "ORPHAN_ALIVE=0"
         assert upload_call["argv"][upload_call["argv"].index("--commit-message") + 1] == "Live sync grpo_opsd_filler step 30 HF checkpoint"
         assert (hf_root / ".uploaded_webshop_3b_grpo_opsd_filler_s0_step_30").is_file()
         assert list(hf_root.glob("*.tmp")) == [], "Leftover .tmp directories must be cleaned on watcher stop!"
+
+
+def test_8_modelscope_isolated_paths_and_unified_hf_exports(monkeypatch):
+    """Verify upload_to_modelscope isolates all remote paths under repo_subdir and unifies --hf-dir & --hf-root under hf_exports/."""
+    spec = importlib.util.spec_from_file_location("export_hf_and_upload", str(ROOT / "scripts" / "export_hf_and_upload.py"))
+    export_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(export_mod)
+
+    file_uploads: list[dict] = []
+    folder_uploads: list[dict] = []
+
+    class _FakeHubApi:
+        def login(self, token):
+            pass
+
+        def create_model(self, model_id, visibility):
+            pass
+
+        def upload_file(self, **kwargs):
+            file_uploads.append(kwargs)
+
+        def upload_folder(self, **kwargs):
+            folder_uploads.append(kwargs)
+
+    fake_api_mod = types.ModuleType("modelscope.hub.api")
+    fake_api_mod.HubApi = _FakeHubApi
+    monkeypatch.setitem(sys.modules, "modelscope", types.ModuleType("modelscope"))
+    monkeypatch.setitem(sys.modules, "modelscope.hub", types.ModuleType("modelscope.hub"))
+    monkeypatch.setitem(sys.modules, "modelscope.hub.api", fake_api_mod)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        live_bundle = tmp_path / "webshop_3b_grpo_opsd_filler_s0_live_records.tar.gz"
+        final_bundle = tmp_path / "webshop_3b_grpo_opsd_filler_s0_summary_bundle.tar.gz"
+        live_bundle.write_bytes(b"live")
+        final_bundle.write_bytes(b"final")
+
+        hf_root = tmp_path / "hf_checkpoints"
+        ckpt30 = hf_root / "webshop_3b_grpo_opsd_filler_s0_step_30"
+        ckpt60 = hf_root / "webshop_3b_grpo_opsd_filler_s0_step_60"
+        ckpt30.mkdir(parents=True)
+        ckpt60.mkdir(parents=True)
+        (ckpt30 / "config.json").write_text("{}")
+        (ckpt60 / "config.json").write_text("{}")
+
+        repo_id = "zcy12333/CoDe-OPD-StageA-WebShop"
+        sub = "webshop_filler_plasticity_3b_s0"
+
+        # 1. Live records upload -> .../live/<live_bundle>
+        export_mod.upload_to_modelscope(
+            repo_id=repo_id,
+            token="tok",
+            bundle_path=live_bundle,
+            repo_subdir=sub,
+            bundle_subdir="live",
+            commit_message="Live sync grpo_opsd_filler records",
+        )
+        # 2. Live single-step HF upload -> .../hf_exports/<ckpt30>
+        export_mod.upload_to_modelscope(
+            repo_id=repo_id,
+            token="tok",
+            hf_dir=ckpt30,
+            repo_subdir=sub,
+            commit_message="Live sync grpo_opsd_filler step 30 HF checkpoint",
+        )
+        # 3. Post-arm final upload -> .../bundles/<final_bundle> + .../hf_exports/<ckpt60> (skips ckpt30 via shared repo_tag!)
+        export_mod.upload_to_modelscope(
+            repo_id=repo_id,
+            token="tok",
+            bundle_path=final_bundle,
+            hf_root=hf_root,
+            repo_subdir=sub,
+            bundle_subdir="bundles",
+        )
+
+    assert [u["path_in_repo"] for u in file_uploads] == [
+        f"{sub}/live/{live_bundle.name}",
+        f"{sub}/bundles/{final_bundle.name}",
+    ]
+    assert [u["path_in_repo"] for u in folder_uploads] == [
+        f"{sub}/hf_exports/{ckpt30.name}",
+        f"{sub}/hf_exports/{ckpt60.name}",
+    ]
