@@ -434,7 +434,7 @@ def test_5_bare_zero_env_dry_run_launcher():
     assert "GPUS=8 | TP=1 | MICRO_BS=4 | LOGPROB_BS=8 | MEM=0.55" in out
     assert "param_offload=0, optimizer_offload=0" in out
     assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop" in out
-    assert "LIVE_UPLOAD=1 (interval=600s)" in out
+    assert "LIVE_UPLOAD=1 (interval=600s, ckpts=1)" in out
     assert '"+algorithm.cord.teacher_skill_mode": "filler"' in out
     assert '"trainer.resume_mode": "disable"' in out
     assert '"trainer.total_epochs": 150' in out
@@ -476,7 +476,7 @@ def test_6_live_upload_token_compat_and_watcher_lifecycle():
     proc_tok = subprocess.run(["bash", str(launcher)], cwd=str(ROOT), env=clean_env, capture_output=True, text=True)
     assert proc_tok.returncode == 0
     assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop (token_set=yes)" in proc_tok.stdout
-    assert "LIVE_UPLOAD=1 (interval=600s)" in proc_tok.stdout
+    assert "LIVE_UPLOAD=1 (interval=600s, ckpts=1)" in proc_tok.stdout
 
     # (b) End-to-end live watcher test with stub uploader script (zero network calls)
     with tempfile.TemporaryDirectory() as tmp:
@@ -561,3 +561,116 @@ echo "ORPHAN_ALIVE=0"
             assert any(n.endswith("metrics.jsonl") for n in names)
             assert any(n.endswith("run.log") for n in names)
         assert (arm_dir / "live_upload.log").is_file()
+
+
+def test_7_live_upload_ckpts_cpu_merge_single_step_and_dedup():
+    """Verify live CPU checkpoint merge & --hf-dir single-step upload skips incomplete ckpts, merges on CPU, uploads once, and leaves 0 orphans/.tmp."""
+    launcher = ROOT / "scripts" / "run_webshop_filler_and_plasticity.sh"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        out_base = tmp_path / "out_base"
+        out_root = out_base / "qwen2.5-3b-instruct_webshop_s0"
+        hf_root = out_root / "hf_checkpoints"
+        arm_dir = out_root / "grpo_opsd_filler"
+        ckpt30_actor = arm_dir / "checkpoints" / "global_step_30" / "actor"
+        ckpt30_actor.mkdir(parents=True)
+
+        # Start with only 1 of 2 rank shards and NO latest_checkpointed_iteration.txt -> must be skipped!
+        (ckpt30_actor / "model_world_size_2_rank_0.pt").write_bytes(b"shard0")
+
+        calls_log = tmp_path / "stub_calls.jsonl"
+        stub_script = tmp_path / "stub_export_upload.py"
+        stub_script.write_text(
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            f"log_path = Path({str(calls_log)!r})\n"
+            "argv = sys.argv[1:]\n"
+            "rec = {'argv': argv, 'cuda_vis': os.environ.get('CUDA_VISIBLE_DEVICES', '<unset>'), 'token': os.environ.get('MODELSCOPE_API_TOKEN', '')}\n"
+            "with log_path.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(rec) + '\\n')\n"
+            "if argv and argv[0] == 'merge':\n"
+            "    out_dir = Path(argv[argv.index('--out-dir') + 1])\n"
+            "    out_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    (out_dir / 'config.json').write_text('{\"model_type\": \"qwen2\"}', encoding='utf-8')\n"
+            "    (out_dir / 'model.safetensors').write_bytes(b'merged')\n",
+            encoding="utf-8",
+        )
+
+        harness = f"""
+set -euo pipefail
+export LIVE_UPLOAD_TEST_ONLY=1
+export OUT_ROOT_BASE="{out_base}"
+export GPUS=2
+export TP=1
+export MICRO_BS=4
+export MODELSCOPE_TOKEN="stub_ckpt_tok"
+export LIVE_UPLOAD=1
+export LIVE_UPLOAD_CKPTS=1
+export LIVE_UPLOAD_INTERVAL=1
+export EXPORT_HF=1
+export PYTHON_BIN="{sys.executable}"
+export EXPORT_UPLOAD_SCRIPT="{stub_script}"
+source "{launcher}"
+start_live_upload_watcher "grpo_opsd_filler" "{arm_dir}" "30 60"
+WPID="${{LIVE_UPLOAD_PID}}"
+
+# Tick 1: missing latest_checkpointed_iteration.txt AND missing rank_1 -> zero calls
+sleep 1.6
+CALLS_INCOMPLETE=0
+[[ -f "{calls_log}" ]] && CALLS_INCOMPLETE="$(wc -l < "{calls_log}" | tr -d ' ')"
+echo "CALLS_INCOMPLETE=${{CALLS_INCOMPLETE}}"
+
+# Add latest_checkpointed_iteration.txt=30, STILL missing rank_1 -> still skipped!
+echo "30" > "{arm_dir}/checkpoints/latest_checkpointed_iteration.txt"
+sleep 1.4
+CALLS_MISSING_SHARD=0
+[[ -f "{calls_log}" ]] && CALLS_MISSING_SHARD="$(wc -l < "{calls_log}" | tr -d ' ')"
+echo "CALLS_MISSING_SHARD=${{CALLS_MISSING_SHARD}}"
+
+# Now complete rank_1 shard -> watcher must CPU-merge (CUDA_VISIBLE_DEVICES="") + upload --hf-dir ONCE!
+printf 'shard1' > "{ckpt30_actor}/model_world_size_2_rank_1.pt"
+for _ in $(seq 1 30); do
+  [[ -f "{hf_root}/.uploaded_webshop_3b_grpo_opsd_filler_s0_step_30" ]] && break
+  sleep 0.2
+done
+
+# Sleep across another full interval -> must NOT re-merge or re-upload step 30!
+sleep 1.6
+CALLS_FINAL="$(wc -l < "{calls_log}" | tr -d ' ')"
+echo "CALLS_FINAL=${{CALLS_FINAL}}"
+
+# Create a fake leftover .tmp dir to confirm stop_live_upload_watcher cleans it up
+mkdir -p "{hf_root}/stale_interrupted.tmp"
+stop_live_upload_watcher
+if kill -0 "${{WPID}}" 2>/dev/null; then
+  echo "ORPHAN_ALIVE=1"
+  exit 1
+fi
+echo "ORPHAN_ALIVE=0"
+"""
+        proc = subprocess.run(["bash", "-c", harness], cwd=str(ROOT), capture_output=True, text=True, timeout=25)
+        assert proc.returncode == 0, f"Live ckpt harness failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        assert "CALLS_INCOMPLETE=0" in proc.stdout, f"Merged without latest_checkpointed_iteration.txt!\n{proc.stdout}"
+        assert "CALLS_MISSING_SHARD=0" in proc.stdout, f"Merged with missing FSDP rank shard!\n{proc.stdout}"
+        assert "CALLS_FINAL=2" in proc.stdout, f"Expected exact 2 calls (1 merge + 1 upload), got:\n{proc.stdout}"
+        assert "ORPHAN_ALIVE=0" in proc.stdout
+
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(calls) == 2
+        merge_call, upload_call = calls[0], calls[1]
+        assert merge_call["argv"][0] == "merge"
+        assert merge_call["cuda_vis"] == "", f"Live merge MUST set CUDA_VISIBLE_DEVICES='' (got {merge_call['cuda_vis']!r})"
+        assert merge_call["argv"][merge_call["argv"].index("--out-dir") + 1].endswith(".tmp")
+
+        assert upload_call["argv"][0] == "upload"
+        assert upload_call["token"] == "stub_ckpt_tok"
+        assert "--hf-dir" in upload_call["argv"]
+        assert "--hf-root" not in upload_call["argv"]
+        uploaded_dir = Path(upload_call["argv"][upload_call["argv"].index("--hf-dir") + 1])
+        assert uploaded_dir == hf_root / "webshop_3b_grpo_opsd_filler_s0_step_30"
+        assert (uploaded_dir / "config.json").is_file()
+        assert "--commit-message" in upload_call["argv"]
+        assert upload_call["argv"][upload_call["argv"].index("--commit-message") + 1] == "Live sync grpo_opsd_filler step 30 HF checkpoint"
+        assert (hf_root / ".uploaded_webshop_3b_grpo_opsd_filler_s0_step_30").is_file()
+        assert list(hf_root.glob("*.tmp")) == [], "Leftover .tmp directories must be cleaned on watcher stop!"

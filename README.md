@@ -86,9 +86,11 @@ export MODELSCOPE_CACHE="/data/modelscope_cache"
 # MODELSCOPE_REPO defaults to zcy12333/CoDe-OPD-StageA-WebShop; periodic live sync defaults to every 600s):
 export MODELSCOPE_API_TOKEN="<paste-token-here>"   # or export MODELSCOPE_TOKEN="<paste-token-here>"
 export MODELSCOPE_REPO="zcy12333/CoDe-OPD-StageA-WebShop"
-# Optional live-upload tuning (enabled by default during training; uploads lightweight records only, never blocks training):
+# Optional live-upload tuning (enabled by default during training; uploads lightweight records
+# and CPU-merges/uploads completed HF checkpoints serially without blocking training):
 # export LIVE_UPLOAD=1
 # export LIVE_UPLOAD_INTERVAL=600
+# export LIVE_UPLOAD_CKPTS=1
 
 # Optional: if webshop_cov_opsd_3b_skillsd_base_step60 is already downloaded locally, point to it:
 # export ARM2_S60_MODEL_PATH="/data/models/webshop_cov_opsd_3b_skillsd_base_step60"
@@ -106,7 +108,7 @@ bash scripts/run_webshop_filler_and_plasticity.sh
 # Watch Arm 1 per-step metrics (verify actor/teacher_skill_filler=1.0, actor/teacher_filler_max_tok_diff<=2):
 tail -f outputs/webshop_filler_plasticity/qwen2.5-3b-instruct_webshop_s0/grpo_opsd_filler/runs/train-*/metrics.jsonl
 
-# Watch periodic live-upload watcher log (syncs webshop_3b_<arm>_s0_live_records.tar.gz every 600s):
+# Watch periodic live-upload watcher log (syncs records + completed HF checkpoints every 600s):
 tail -f outputs/webshop_filler_plasticity/qwen2.5-3b-instruct_webshop_s0/grpo_opsd_filler/live_upload.log
 
 # Watch Arm 2 per-step metrics:
@@ -127,8 +129,8 @@ python scripts/export_hf_and_upload.py upload \
 ## Deliverables Verified & Uploaded Per Arm
 
 Every arm passes `scripts/verify_deliverables.py` and uploads to **`zcy12333/CoDe-OPD-StageA-WebShop`**:
-1. **Periodic live records snapshot during training (`webshop_3b_<arm>_s0_live_records.tar.gz`)**:
-   - Non-blocking background sync every `LIVE_UPLOAD_INTERVAL` seconds (`600s` default, `LIVE_UPLOAD=1`), skipping unchanged snapshots and logging to `<arm>/live_upload.log` without ever interrupting training or contending with HF checkpoint merges.
+1. **Periodic live records & HF checkpoints during training**:
+   - Non-blocking single-threaded background sync every `LIVE_UPLOAD_INTERVAL` seconds (`600s` default, `LIVE_UPLOAD=1`, `LIVE_UPLOAD_CKPTS=1`): uploads `webshop_3b_<arm>_s0_live_records.tar.gz` (skipping unchanged snapshots) and serially CPU-merges (`CUDA_VISIBLE_DEVICES=""`) & uploads each completed checkpoint step (`hf_exports/webshop_3b_<arm>_s0_step_<N>/`) once `latest_checkpointed_iteration.txt` and all 8 FSDP rank shards are present. Logs to `<arm>/live_upload.log` without interrupting training; already-uploaded steps are skipped at arm completion.
 2. **Per-arm final summary bundle (`webshop_3b_<arm>_s0_summary_bundle.tar.gz`)**:
    - `runs/train-*/metrics.jsonl`, `config.json`, `command.txt`, `provenance.json`, `run.log`
    - `runs/evaluate-*/evaluation/{summary.json,per_pass.json,traces/*.jsonl}` (`500` goals × `4` passes, `T=0.4`)

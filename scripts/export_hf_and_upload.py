@@ -142,6 +142,7 @@ def upload_to_modelscope(
     token: str,
     bundle_path: Path | None = None,
     hf_root: Path | None = None,
+    hf_dir: Path | None = None,
     private: bool = True,
     max_attempts: int = 3,
     commit_message: str | None = None,
@@ -175,9 +176,32 @@ def upload_to_modelscope(
             max_attempts=max_attempts,
         )
 
+    repo_tag = hashlib.sha256(repo_id.encode()).hexdigest()[:10]
+
+    if hf_dir is not None and hf_dir.is_dir():
+        marker = hf_dir / f".uploaded_{repo_tag}"
+        if marker.is_file():
+            print(f"[modelscope] Skipping already-uploaded HF checkpoint: {hf_dir.name}")
+        else:
+            path_in_repo = f"hf_exports/{hf_dir.name}"
+            msg = commit_message or f"Upload HF checkpoint {hf_dir.name}"
+            print(f"[modelscope] Uploading single HF checkpoint folder: {hf_dir.name} -> {repo_id}/{path_in_repo}")
+            _retry_upload(
+                lambda d=hf_dir, p_repo=path_in_repo, m=msg: api.upload_folder(
+                    repo_id=repo_id,
+                    folder_path=str(d),
+                    path_in_repo=p_repo,
+                    repo_type="model",
+                    token=token,
+                    commit_message=m,
+                ),
+                label=f"folder {hf_dir.name}",
+                max_attempts=max_attempts,
+            )
+            marker.write_text(f"{repo_id}\n")
+
     if hf_root is not None and hf_root.is_dir():
-        repo_tag = hashlib.sha256(repo_id.encode()).hexdigest()[:10]
-        for ckpt_dir in sorted(p for p in hf_root.iterdir() if p.is_dir()):
+        for ckpt_dir in sorted(p for p in hf_root.iterdir() if p.is_dir() and not p.name.endswith(".tmp")):
             marker = ckpt_dir / f".uploaded_{repo_tag}"
             if marker.is_file():
                 print(f"[modelscope] Skipping already-uploaded HF checkpoint: {ckpt_dir.name}")
@@ -291,7 +315,13 @@ def main():
     )
     u.add_argument("--bundle", type=Path, default=None)
     u.add_argument("--hf-root", type=Path, default=None)
-    u.add_argument("--commit-message", default=None, help="Optional custom commit message for bundle upload.")
+    u.add_argument(
+        "--hf-dir",
+        type=Path,
+        default=None,
+        help="Upload a single merged HF checkpoint directory to hf_exports/<basename>/ on the target repo.",
+    )
+    u.add_argument("--commit-message", default=None, help="Optional custom commit message for bundle or --hf-dir upload.")
     u.add_argument("--public", action="store_true", help="Create public repo (default: private).")
 
     d = sub.add_parser("download-ckpt", help="Download and verify a merged HF checkpoint subfolder from ModelScope.")
@@ -318,6 +348,7 @@ def main():
             token=token,
             bundle_path=args.bundle.resolve() if args.bundle else None,
             hf_root=args.hf_root.resolve() if args.hf_root else None,
+            hf_dir=args.hf_dir.resolve() if args.hf_dir else None,
             private=not args.public,
             commit_message=args.commit_message,
         )

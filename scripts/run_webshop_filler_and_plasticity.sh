@@ -43,8 +43,9 @@ Defaults (zero-env bare execution):
   SEED=0
   MODELSCOPE_REPO=zcy12333/CoDe-OPD-StageA-WebShop
   MODELSCOPE_API_TOKEN / MODELSCOPE_TOKEN  (either env var accepted for upload/download)
-  LIVE_UPLOAD=1                   (1=periodic live record sync during training; 0=disable)
+  LIVE_UPLOAD=1                   (1=periodic live sync during training; 0=disable)
   LIVE_UPLOAD_INTERVAL=600        (live sync interval in seconds; default 600s = 10 min)
+  LIVE_UPLOAD_CKPTS=1             (1=serial CPU merge & single-step HF upload of completed steps; 0=records only)
   OUT_ROOT_BASE=./outputs/webshop_filler_plasticity
 
 Examples:
@@ -115,6 +116,7 @@ export MODELSCOPE_API_TOKEN="${MODELSCOPE_API_TOKEN:-${MODELSCOPE_TOKEN:-}}"
 export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/CoDe-OPD-StageA-WebShop}"
 export LIVE_UPLOAD="${LIVE_UPLOAD:-1}"
 export LIVE_UPLOAD_INTERVAL="${LIVE_UPLOAD_INTERVAL:-600}"
+export LIVE_UPLOAD_CKPTS="${LIVE_UPLOAD_CKPTS:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_EVAL="${SKIP_EVAL:-0}"
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
@@ -238,7 +240,7 @@ echo "SEED / TEST_FREQ : ${SEED} / ${TEST_FREQ} (val=${VAL_BATCH_SIZE}, final ev
 echo "HF_HOME          : ${HF_HOME}"
 echo "MODELSCOPE_CACHE : ${MODELSCOPE_CACHE}"
 echo "MODELSCOPE_REPO  : ${MODELSCOPE_REPO} (token_set=$( [[ -n "${MODELSCOPE_API_TOKEN:-}" ]] && echo yes || echo no ))"
-echo "LIVE_UPLOAD      : LIVE_UPLOAD=${LIVE_UPLOAD} (interval=${LIVE_UPLOAD_INTERVAL}s)"
+echo "LIVE_UPLOAD      : LIVE_UPLOAD=${LIVE_UPLOAD} (interval=${LIVE_UPLOAD_INTERVAL}s, ckpts=${LIVE_UPLOAD_CKPTS})"
 echo "OUT_ROOT         : ${OUT_ROOT}"
 echo "DRY_RUN          : ${DRY_RUN}"
 echo "============================================================"
@@ -347,10 +349,17 @@ LIVE_UPLOAD_PID=""
 stop_live_upload_watcher() {
   if [[ -n "${LIVE_UPLOAD_PID}" ]]; then
     if kill -0 "${LIVE_UPLOAD_PID}" 2>/dev/null; then
+      if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -P "${LIVE_UPLOAD_PID}" 2>/dev/null || true
+      fi
       kill "${LIVE_UPLOAD_PID}" 2>/dev/null || true
       wait "${LIVE_UPLOAD_PID}" 2>/dev/null || true
     fi
     LIVE_UPLOAD_PID=""
+  fi
+  # Clean any interrupted live merge .tmp directories before post-arm final merge/upload runs.
+  if [[ -n "${HF_ROOT:-}" && -d "${HF_ROOT}" ]]; then
+    rm -rf "${HF_ROOT}"/*.tmp 2>/dev/null || true
   fi
 }
 
@@ -460,9 +469,96 @@ PYEOF
   fi
 }
 
+_live_upload_ckpts_once() {
+  local arm="$1"
+  local arm_dir="$2"
+  local arm_export_steps="${3:-}"
+
+  if [[ "${LIVE_UPLOAD_CKPTS}" != "1" || "${EXPORT_HF}" != "1" || -z "${arm_export_steps}" ]]; then
+    return 0
+  fi
+
+  local latest_file="${arm_dir}/checkpoints/latest_checkpointed_iteration.txt"
+  [[ -f "${latest_file}" ]] || return 0
+
+  local latest_iter=""
+  latest_iter="$(tr -dc '0-9' < "${latest_file}" 2>/dev/null || true)"
+  [[ -n "${latest_iter}" ]] || return 0
+
+  mkdir -p "${HF_ROOT}"
+  local step=""
+  for step in ${arm_export_steps}; do
+    if (( step > latest_iter )); then
+      continue
+    fi
+
+    local ckpt_name="webshop_3b_${arm}_s${SEED}_step_${step}"
+    local done_marker="${HF_ROOT}/.uploaded_${ckpt_name}"
+    if [[ -f "${done_marker}" ]]; then
+      continue
+    fi
+
+    local actor_dir="${arm_dir}/checkpoints/global_step_${step}/actor"
+    [[ -d "${actor_dir}" ]] || continue
+
+    # Verify all GPUS FSDP rank shards (0..GPUS-1) exist and are non-empty before merging.
+    local missing_shard=0
+    local r=0
+    while (( r < GPUS )); do
+      if [[ ! -s "${actor_dir}/model_world_size_${GPUS}_rank_${r}.pt" ]]; then
+        missing_shard=1
+        break
+      fi
+      r=$((r + 1))
+    done
+    if [[ "${missing_shard}" == "1" ]]; then
+      continue
+    fi
+
+    local out_hf_dir="${HF_ROOT}/${ckpt_name}"
+    local tmp_hf_dir="${out_hf_dir}.tmp"
+
+    if [[ ! -f "${out_hf_dir}/config.json" ]]; then
+      rm -rf "${tmp_hf_dir}"
+      echo "[live_upload] $(date -u +%FT%TZ) CPU-merging ${arm} step ${step} -> ${out_hf_dir}"
+      local merge_rc=0
+      CUDA_VISIBLE_DEVICES="" "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" merge \
+        --actor-dir "${actor_dir}" \
+        --out-dir "${tmp_hf_dir}" &
+      _child_pid=$!
+      wait "${_child_pid}" || merge_rc=$?
+      _child_pid=""
+      if [[ "${merge_rc}" -ne 0 ]]; then
+        echo "[live_upload][WARN] $(date -u +%FT%TZ) CPU merge failed (rc=${merge_rc}) for ${arm} step ${step}; cleaning tmp."
+        rm -rf "${tmp_hf_dir}"
+        continue
+      fi
+      rm -rf "${out_hf_dir}"
+      mv "${tmp_hf_dir}" "${out_hf_dir}"
+    fi
+
+    echo "[live_upload] $(date -u +%FT%TZ) Uploading single HF checkpoint ${ckpt_name} -> ${MODELSCOPE_REPO}/hf_exports/${ckpt_name}"
+    local up_rc=0
+    "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" upload \
+      --repo-id "${MODELSCOPE_REPO}" \
+      --hf-dir "${out_hf_dir}" \
+      --commit-message "Live sync ${arm} step ${step} HF checkpoint" &
+    _child_pid=$!
+    wait "${_child_pid}" || up_rc=$?
+    _child_pid=""
+    if [[ "${up_rc}" -eq 0 ]]; then
+      printf '%s\n' "${MODELSCOPE_REPO}" > "${done_marker}"
+      echo "[live_upload] $(date -u +%FT%TZ) Live HF checkpoint sync succeeded for ${ckpt_name}."
+    else
+      echo "[live_upload][WARN] $(date -u +%FT%TZ) Live HF upload failed (rc=${up_rc}) for ${ckpt_name}; will retry next interval."
+    fi
+  done
+}
+
 start_live_upload_watcher() {
   local arm="$1"
   local arm_dir="$2"
+  local arm_export_steps="${3:-}"
   local live_bundle="${OUT_ROOT}/webshop_3b_${arm}_s${SEED}_live_records.tar.gz"
   local state_file="${arm_dir}/.live_upload_last_fp"
   local log_file="${arm_dir}/live_upload.log"
@@ -473,18 +569,23 @@ start_live_upload_watcher() {
   fi
 
   mkdir -p "${arm_dir}"
-  echo "[live_upload] Starting non-blocking live watcher for ${arm} (interval=${LIVE_UPLOAD_INTERVAL}s, repo=${MODELSCOPE_REPO}) -> ${log_file}"
+  echo "[live_upload] Starting non-blocking live watcher for ${arm} (interval=${LIVE_UPLOAD_INTERVAL}s, ckpts=${LIVE_UPLOAD_CKPTS}, repo=${MODELSCOPE_REPO}) -> ${log_file}"
   (
     set +e
-    _sleep_pid=""
-    trap '[[ -n "${_sleep_pid}" ]] && kill "${_sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
-    echo "[live_upload] $(date -u +%FT%TZ) Watcher started (pid=$$, arm=${arm}, interval=${LIVE_UPLOAD_INTERVAL}s, repo=${MODELSCOPE_REPO})"
+    _child_pid=""
+    _watcher_cleanup() {
+      [[ -n "${_child_pid}" ]] && kill "${_child_pid}" 2>/dev/null || true
+      exit 0
+    }
+    trap _watcher_cleanup TERM INT
+    echo "[live_upload] $(date -u +%FT%TZ) Watcher started (pid=$$, arm=${arm}, interval=${LIVE_UPLOAD_INTERVAL}s, ckpts=${LIVE_UPLOAD_CKPTS}, repo=${MODELSCOPE_REPO})"
     while true; do
       sleep "${LIVE_UPLOAD_INTERVAL}" &
-      _sleep_pid=$!
-      wait "${_sleep_pid}" || break
-      _sleep_pid=""
+      _child_pid=$!
+      wait "${_child_pid}" || break
+      _child_pid=""
       _live_upload_once "${arm}" "${arm_dir}" "${live_bundle}" "${state_file}"
+      _live_upload_ckpts_once "${arm}" "${arm_dir}" "${arm_export_steps}"
     done
   ) >> "${log_file}" 2>&1 &
   LIVE_UPLOAD_PID=$!
@@ -585,7 +686,7 @@ run_arm() {
     echo "============================================================"
     echo " >>> [TRAIN] ${arm} | model=${arm_model} | steps=${arm_steps} (GPUS=${GPUS}, TP=${TP}) -> ${arm_dir}"
     echo "============================================================"
-    start_live_upload_watcher "${arm}" "${arm_dir}"
+    start_live_upload_watcher "${arm}" "${arm_dir}" "${arm_export_steps}"
     local train_rc=0
     "${PYTHON_BIN}" -m cord.launch train \
       "${common_args[@]}" \
@@ -628,9 +729,12 @@ run_arm() {
       local actor_dir="${arm_dir}/checkpoints/global_step_${step}/actor"
       local out_hf_dir="${HF_ROOT}/webshop_3b_${arm}_s${SEED}_step_${step}"
       if [[ -d "${actor_dir}" && ! -f "${out_hf_dir}/config.json" ]]; then
-        "${PYTHON_BIN}" scripts/export_hf_and_upload.py merge \
+        rm -rf "${out_hf_dir}.tmp"
+        "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" merge \
           --actor-dir "${actor_dir}" \
-          --out-dir "${out_hf_dir}"
+          --out-dir "${out_hf_dir}.tmp"
+        rm -rf "${out_hf_dir}"
+        mv "${out_hf_dir}.tmp" "${out_hf_dir}"
       fi
     done
   fi
@@ -655,12 +759,12 @@ run_arm() {
 
   if [[ -n "${MODELSCOPE_API_TOKEN:-}" && -n "${MODELSCOPE_REPO}" ]]; then
     echo ""
-    echo ">>> [UPLOAD] Uploading ${arm} bundle + merged HF checkpoints -> ${MODELSCOPE_REPO}..."
+    echo ">>> [UPLOAD] Uploading ${arm} bundle + remaining merged HF checkpoints -> ${MODELSCOPE_REPO}..."
     local upload_args=(--repo-id "${MODELSCOPE_REPO}" --bundle "${bundle}")
     if [[ -d "${HF_ROOT}" ]]; then
       upload_args+=(--hf-root "${HF_ROOT}")
     fi
-    if ! "${PYTHON_BIN}" scripts/export_hf_and_upload.py upload "${upload_args[@]}"; then
+    if ! "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" upload "${upload_args[@]}"; then
       echo "[WARN] ModelScope upload failed for ${arm}; local artifacts remain intact at ${OUT_ROOT}." >&2
     fi
   fi
