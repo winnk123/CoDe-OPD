@@ -212,7 +212,7 @@ resolve_arm2_model_path() {
       echo "${ARM2_S60_MODEL_PATH}"
       return 0
     fi
-    "${PYTHON_BIN}" scripts/export_hf_and_upload.py verify-ckpt --ckpt-dir "${ARM2_S60_MODEL_PATH}"
+    "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" verify-ckpt --ckpt-dir "${ARM2_S60_MODEL_PATH}"
     return 0
   fi
 
@@ -223,7 +223,7 @@ resolve_arm2_model_path() {
   fi
 
   echo "[Arm 2] Resolving starting checkpoint ${ARM2_S60_MODELSCOPE_REPO}/${ARM2_S60_MODELSCOPE_SUBPATH} into ${MODELSCOPE_CACHE} ..." >&2
-  "${PYTHON_BIN}" scripts/export_hf_and_upload.py download-ckpt \
+  "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" download-ckpt \
     --repo-id "${ARM2_S60_MODELSCOPE_REPO}" \
     --subpath "${ARM2_S60_MODELSCOPE_SUBPATH}" \
     --cache-dir "${MODELSCOPE_CACHE}"
@@ -249,7 +249,7 @@ echo "============================================================"
 
 if [[ "${DRY_RUN}" != "1" && "${SKIP_PREFLIGHT}" != "1" && "${LIVE_UPLOAD_TEST_ONLY:-0}" != "1" ]]; then
   echo ""
-  echo "[Preflight 1/4] Checking GPUs, Blackwell/NVLink env, disk space, and Python/Java packages..."
+  echo "[Preflight 1/5] Checking GPUs, Blackwell/NVLink env, disk space, and Python/Java packages..."
   nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv,noheader
   GPU_COUNT="$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')"
   if [[ "${GPU_COUNT}" -lt "${GPUS}" ]]; then
@@ -274,9 +274,9 @@ if [[ "${DRY_RUN}" != "1" && "${SKIP_PREFLIGHT}" != "1" && "${LIVE_UPLOAD_TEST_O
   mkdir -p "${OUT_ROOT}" "${HF_HOME}" "${MODELSCOPE_CACHE}"
   FREE_GIB="$(df -BG --output=avail "${OUT_ROOT}" | tail -n 1 | tr -dc '0-9')"
   REQ_GIB=230
-  echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB (recommended >= ${REQ_GIB} GiB for both arms + 8 merged HF ckpts + 64 GiB reserve)"
-  if [[ "${FREE_GIB}" -lt 160 ]]; then
-    echo "ERROR: Free disk (${FREE_GIB} GiB) is below minimum safe threshold (160 GiB). Point OUT_ROOT_BASE to a larger disk." >&2
+  echo "Free disk on ${OUT_ROOT}: ${FREE_GIB} GiB (required >= ${REQ_GIB} GiB for both arms + 8 merged HF ckpts + 64 GiB reserve)"
+  if [[ "${FREE_GIB}" -lt "${REQ_GIB}" ]]; then
+    echo "ERROR: Free disk (${FREE_GIB} GiB) is below required safe threshold (${REQ_GIB} GiB). Point OUT_ROOT_BASE to a larger disk." >&2
     exit 1
   fi
 
@@ -318,13 +318,13 @@ print("All required Python/Java dependencies verified.")
 PYEOF
 
   echo ""
-  echo "[Preflight 2/4] Checking WebShop assets..."
+  echo "[Preflight 2/5] Checking WebShop assets..."
   export WEBSHOP_DATA="${WEBSHOP_DATA:-${REPO_ROOT}/data/webshop}"
   export WEBSHOP_INDEX="${WEBSHOP_INDEX:-${WEBSHOP_DATA}/indexes}"
   if [[ ! -f "${WEBSHOP_DATA}/items_shuffle_1000.json" || ! -f "${WEBSHOP_DATA}/index_manifest.json" || ! -d "${WEBSHOP_INDEX}" ]]; then
     if [[ "${AUTO_SETUP_WEBSHOP}" == "1" ]]; then
       echo "WebShop assets not found at ${WEBSHOP_DATA}; running scripts/setup_webshop.sh..."
-      bash scripts/setup_webshop.sh --directory "${WEBSHOP_DATA}"
+      PYTHON_BIN="${PYTHON_BIN}" bash scripts/setup_webshop.sh --directory "${WEBSHOP_DATA}"
     else
       echo "ERROR: Missing WEBSHOP_DATA=${WEBSHOP_DATA} or WEBSHOP_INDEX=${WEBSHOP_INDEX}." >&2
       exit 1
@@ -333,13 +333,23 @@ PYEOF
   echo "Verified WEBSHOP_DATA=${WEBSHOP_DATA} | WEBSHOP_INDEX=${WEBSHOP_INDEX}"
 
   echo ""
-  echo "[Preflight 3/4] Running unit tests (tests/test_filler_and_plasticity.py)..."
+  echo "[Preflight 3/5] Checking Arm 2 starting checkpoint (eager download/verify)..."
+  if [[ " ${ARMS} " == *" arm2_s60_to_grpo "* ]]; then
+    ARM2_S60_MODEL_PATH="$(resolve_arm2_model_path)"
+    export ARM2_S60_MODEL_PATH
+    echo "Verified ARM2_S60_MODEL_PATH=${ARM2_S60_MODEL_PATH}"
+  else
+    echo "arm2_s60_to_grpo not in ARMS; skipping Arm 2 checkpoint preflight."
+  fi
+
+  echo ""
+  echo "[Preflight 4/5] Running unit tests (tests/test_filler_and_plasticity.py)..."
   if [[ -f "tests/test_filler_and_plasticity.py" ]]; then
     PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}" "${PYTHON_BIN}" -m pytest -q tests/test_filler_and_plasticity.py
   fi
 
   echo ""
-  echo "[Preflight 4/4] Preflight passed."
+  echo "[Preflight 5/5] Preflight passed."
 elif [[ "${DRY_RUN}" != "1" ]]; then
   mkdir -p "${OUT_ROOT}" "${HF_HOME}" "${MODELSCOPE_CACHE}"
   export WEBSHOP_DATA="${WEBSHOP_DATA:-${REPO_ROOT}/data/webshop}"

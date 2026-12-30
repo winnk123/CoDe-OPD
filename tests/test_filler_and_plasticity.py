@@ -761,3 +761,88 @@ def test_8_modelscope_isolated_paths_and_unified_hf_exports(monkeypatch):
         f"{sub}/hf_exports/{ckpt30.name}",
         f"{sub}/hf_exports/{ckpt60.name}",
     ]
+
+
+def test_9_preflight_disk_guard_eager_arm2_and_setup_webshop_python_bin():
+    """Verify setup_webshop.sh PYTHON_BIN compat, 230 GiB disk guard, and eager Arm 2 checkpoint preflight."""
+    setup_sh = ROOT / "scripts" / "setup_webshop.sh"
+    launcher = ROOT / "scripts" / "run_webshop_filler_and_plasticity.sh"
+
+    # (a) scripts/setup_webshop.sh passes bash -n, avoids hardcoded `exec python `, and honors PYTHON_BIN
+    assert subprocess.run(["bash", "-n", str(setup_sh)], check=False).returncode == 0
+    setup_text = setup_sh.read_text(encoding="utf-8")
+    assert "exec python " not in setup_text
+    assert 'PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"' in setup_text
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        fake_py = tmp_path / "fake_python.sh"
+        fake_py.write_text("#!/usr/bin/env bash\necho \"FAKE_PY_ARGS:$*\"\n", encoding="utf-8")
+        fake_py.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME")}
+        env["PYTHON_BIN"] = str(fake_py)
+        proc_sw = subprocess.run(
+            ["bash", str(setup_sh), "--directory", "/tmp/ws_test"],
+            cwd=str(ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc_sw.returncode == 0, proc_sw.stderr
+        assert "FAKE_PY_ARGS:-m cord.setup_webshop --directory /tmp/ws_test" in proc_sw.stdout
+
+        # (b) Launcher disk preflight hard-aborts at REQ_GIB=230 (not 160) & forwards PYTHON_BIN to setup_webshop.sh
+        launcher_text = launcher.read_text(encoding="utf-8")
+        assert "REQ_GIB=230" in launcher_text
+        assert 'if [[ "${FREE_GIB}" -lt "${REQ_GIB}" ]]; then' in launcher_text
+        assert 'if [[ "${FREE_GIB}" -lt 160 ]]' not in launcher_text
+        assert 'PYTHON_BIN="${PYTHON_BIN}" bash scripts/setup_webshop.sh --directory "${WEBSHOP_DATA}"' in launcher_text
+        assert 'if [[ " ${ARMS} " == *" arm2_s60_to_grpo "* ]]; then' in launcher_text
+        assert 'ARM2_S60_MODEL_PATH="$(resolve_arm2_model_path)"' in launcher_text
+
+        # (c) Verify resolve_arm2_model_path invokes download-ckpt when DRY_RUN=0, and makes 0 calls when DRY_RUN=1
+        call_log = tmp_path / "arm2_calls.jsonl"
+        stub_dl = tmp_path / "stub_dl.py"
+        stub_dl.write_text(
+            "import json, sys\n"
+            f"with open({str(call_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "print('/tmp/verified_arm2_s60_ckpt')\n",
+            encoding="utf-8",
+        )
+        # Bare DRY_RUN=1 must NEVER invoke stub_dl (zero network calls)
+        dry_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL")}
+        dry_env["DRY_RUN"] = "1"
+        dry_env["PYTHON_BIN"] = sys.executable
+        dry_env["EXPORT_UPLOAD_SCRIPT"] = str(stub_dl)
+        proc_dry = subprocess.run(["bash", str(launcher)], cwd=str(ROOT), env=dry_env, capture_output=True, text=True)
+        assert proc_dry.returncode == 0, proc_dry.stderr
+        assert not call_log.exists(), "DRY_RUN=1 must not invoke download-ckpt / verify-ckpt!"
+
+        # Live resolve_arm2_model_path (DRY_RUN=0) MUST invoke download-ckpt with exact ModelScope repo & subpath
+        harness = f"""
+set -euo pipefail
+export LIVE_UPLOAD_TEST_ONLY=1
+export DRY_RUN=0
+export OUT_ROOT_BASE="{tmp_path / 'out'}"
+export MODELSCOPE_CACHE="{tmp_path / 'ms_cache'}"
+export PYTHON_BIN="{sys.executable}"
+export EXPORT_UPLOAD_SCRIPT="{stub_dl}"
+source "{launcher}"
+if [[ " ${{ARMS}} " == *" arm2_s60_to_grpo "* ]]; then
+  ARM2_S60_MODEL_PATH="$(resolve_arm2_model_path)"
+  export ARM2_S60_MODEL_PATH
+fi
+echo "RESOLVED=${{ARM2_S60_MODEL_PATH}}"
+"""
+        proc_live = subprocess.run(["bash", "-c", harness], cwd=str(ROOT), capture_output=True, text=True)
+        assert proc_live.returncode == 0, proc_live.stderr
+        assert "RESOLVED=/tmp/verified_arm2_s60_ckpt" in proc_live.stdout
+        calls = [json.loads(line) for line in call_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(calls) == 1
+        assert calls[0][0] == "download-ckpt"
+        assert calls[0][calls[0].index("--repo-id") + 1] == "zcy12333/CoDe-OPD-StageA-SearchQA-A800"
+        assert (
+            calls[0][calls[0].index("--subpath") + 1]
+            == "webshop_cov_opsd_3b_s0_09e3e55/hf_exports/webshop_cov_opsd_3b_skillsd_base_step60"
+        )
