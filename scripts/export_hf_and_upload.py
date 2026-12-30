@@ -7,13 +7,19 @@ Never hardcode API tokens in code; pass MODELSCOPE_API_TOKEN via environment var
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sys
 import time
+
+DEFAULT_MODELSCOPE_REPO = "zcy12333/CoDe-OPD-StageA-WebShop"
+DEFAULT_ARM2_S60_REPO = "zcy12333/CoDe-OPD-StageA-SearchQA-A800"
+DEFAULT_ARM2_S60_SUBPATH = "webshop_cov_opsd_3b_s0_09e3e55/hf_exports/webshop_cov_opsd_3b_skillsd_base_step60"
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -186,6 +192,82 @@ def upload_to_modelscope(
     print(f"[modelscope] Upload complete: https://modelscope.cn/models/{repo_id}")
 
 
+def verify_hf_checkpoint_dir(ckpt_dir: Path) -> Path:
+    """Verify a local merged HuggingFace checkpoint directory is complete and non-empty."""
+    if not ckpt_dir.is_dir():
+        raise FileNotFoundError(f"HF checkpoint directory does not exist: {ckpt_dir}")
+    config_file = ckpt_dir / "config.json"
+    if not config_file.is_file() or config_file.stat().st_size == 0:
+        raise FileNotFoundError(f"Missing or empty config.json in {ckpt_dir}")
+    if not ((ckpt_dir / "tokenizer.json").is_file() or (ckpt_dir / "tokenizer_config.json").is_file()):
+        raise FileNotFoundError(f"Missing tokenizer files (tokenizer.json / tokenizer_config.json) in {ckpt_dir}")
+
+    index_file = ckpt_dir / "model.safetensors.index.json"
+    if index_file.is_file():
+        index_data = json.loads(index_file.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map", {})
+        shard_names = sorted(set(weight_map.values()))
+        if not shard_names:
+            raise ValueError(f"Empty weight_map in {index_file}")
+        for shard in shard_names:
+            shard_path = ckpt_dir / shard
+            if not shard_path.is_file() or shard_path.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing or empty weight shard referenced by index: {shard_path}")
+    else:
+        shards = sorted(ckpt_dir.glob("*.safetensors"))
+        if not shards or any(s.stat().st_size == 0 for s in shards):
+            raise FileNotFoundError(f"No valid non-empty .safetensors weight files found in {ckpt_dir}")
+    return ckpt_dir
+
+
+def download_hf_checkpoint_from_modelscope(
+    repo_id: str,
+    subpath: str,
+    cache_dir: Path,
+    token: str | None = None,
+    max_attempts: int = 3,
+) -> Path:
+    """Download a merged HF checkpoint subfolder from ModelScope into a reusable cache and verify it."""
+    subpath_clean = subpath.strip("/")
+    cache_dir = cache_dir.expanduser().resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # Check if already present in local ModelScope cache layout before making network calls.
+    candidate_cached = cache_dir / repo_id / subpath_clean
+    if candidate_cached.is_dir():
+        try:
+            verify_hf_checkpoint_dir(candidate_cached)
+            print(f"[modelscope] Reusing verified cached checkpoint: {candidate_cached}", file=sys.stderr)
+            return candidate_cached
+        except Exception:
+            pass
+
+    from modelscope.hub.api import HubApi
+    from modelscope.hub.snapshot_download import snapshot_download
+
+    result_box: dict[str, Path] = {}
+
+    def _do_download() -> None:
+        with contextlib.redirect_stdout(sys.stderr):
+            if token:
+                HubApi().login(token)
+            snap_dir = Path(
+                snapshot_download(
+                    model_id=repo_id,
+                    allow_patterns=[f"{subpath_clean}/*"],
+                    cache_dir=str(cache_dir),
+                )
+            )
+        ckpt_dir = snap_dir / subpath_clean
+        verify_hf_checkpoint_dir(ckpt_dir)
+        result_box["path"] = ckpt_dir
+
+    _retry_upload(_do_download, label=f"download {repo_id}/{subpath_clean}", max_attempts=max_attempts)
+    ckpt_path = result_box["path"]
+    print(f"[modelscope] Verified checkpoint ready: {ckpt_path}", file=sys.stderr)
+    return ckpt_path
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -195,10 +277,22 @@ def main():
     m.add_argument("--out-dir", type=Path, required=True)
 
     u = sub.add_parser("upload", help="Upload summary bundle and/or HF checkpoints to ModelScope.")
-    u.add_argument("--repo-id", required=True, help="ModelScope repo id, e.g. zcy12333/CoDe-OPD-StageA-WebShop")
+    u.add_argument(
+        "--repo-id",
+        default=os.environ.get("MODELSCOPE_REPO", DEFAULT_MODELSCOPE_REPO) or DEFAULT_MODELSCOPE_REPO,
+        help=f"ModelScope upload repo id (default: {DEFAULT_MODELSCOPE_REPO}).",
+    )
     u.add_argument("--bundle", type=Path, default=None)
     u.add_argument("--hf-root", type=Path, default=None)
     u.add_argument("--public", action="store_true", help="Create public repo (default: private).")
+
+    d = sub.add_parser("download-ckpt", help="Download and verify a merged HF checkpoint subfolder from ModelScope.")
+    d.add_argument("--repo-id", default=DEFAULT_ARM2_S60_REPO, help=f"Source ModelScope repo (default: {DEFAULT_ARM2_S60_REPO}).")
+    d.add_argument("--subpath", default=DEFAULT_ARM2_S60_SUBPATH, help=f"Subfolder path in repo (default: {DEFAULT_ARM2_S60_SUBPATH}).")
+    d.add_argument("--cache-dir", type=Path, required=True, help="Reusable ModelScope cache directory.")
+
+    v = sub.add_parser("verify-ckpt", help="Verify a local merged HF checkpoint directory is complete.")
+    v.add_argument("--ckpt-dir", type=Path, required=True)
 
     args = p.parse_args()
     if args.cmd == "merge":
@@ -215,6 +309,18 @@ def main():
             hf_root=args.hf_root.resolve() if args.hf_root else None,
             private=not args.public,
         )
+    elif args.cmd == "download-ckpt":
+        token = os.environ.get("MODELSCOPE_API_TOKEN", "").strip() or None
+        ckpt_path = download_hf_checkpoint_from_modelscope(
+            repo_id=args.repo_id,
+            subpath=args.subpath,
+            cache_dir=args.cache_dir,
+            token=token,
+        )
+        print(str(ckpt_path))
+    elif args.cmd == "verify-ckpt":
+        ckpt_path = verify_hf_checkpoint_dir(args.ckpt_dir.expanduser().resolve())
+        print(str(ckpt_path))
 
 
 if __name__ == "__main__":

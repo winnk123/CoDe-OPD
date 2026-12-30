@@ -281,6 +281,8 @@ class SkillSDRayTrainer(RLSDRayTrainer):
             tokenizer=self.tokenizer,
             max_prompt_length=self.config.data.max_prompt_length,
             truncation=self.config.data.get("truncation", "left"),
+            filler_matcher=self._get_filler_matcher(),
+            stats_out=self._last_teacher_batch_stats,
         )
         teacher_batch.batch["dec_positions"] = dec_positions
         teacher_batch.batch["dec_group_ids"] = dec_group_ids
@@ -420,6 +422,7 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                     cord_recipe = self.config.actor_rollout_ref.actor.get("cord_recipe", "skillsd")
                     teacher_skill_mode = self.config.actor_rollout_ref.actor.get("teacher_skill_mode", "matched")
                     metrics["actor/teacher_skill_shuffled"] = 1.0 if teacher_skill_mode == "shuffled" else 0.0
+                    metrics["actor/teacher_skill_filler"] = 1.0 if teacher_skill_mode == "filler" else 0.0
                     if self.config.actor_rollout_ref.actor.get("use_cord_loss", True) and recipe_requires_teacher(cord_recipe):
                         with _timer("teacher_forward", timing_raw):
                             if projection_mode == "cov_opsd":
@@ -433,6 +436,10 @@ class SkillSDRayTrainer(RLSDRayTrainer):
                             else:
                                 teacher_log_probs = self._compute_teacher_log_probs(batch)
                                 batch.batch["teacher_log_probs"] = teacher_log_probs
+                            if teacher_skill_mode == "filler":
+                                metrics["actor/teacher_filler_max_tok_diff"] = float(
+                                    self._last_teacher_batch_stats.get("teacher_filler_max_tok_diff", 0.0)
+                                )
 
                     if self.use_reference_policy:
                         with _timer("ref", timing_raw):

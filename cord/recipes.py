@@ -27,9 +27,16 @@ MODEL = "Qwen/Qwen2.5-3B-Instruct"
 # Legacy names ("skillsd_code", "skillsd", "sdar") are kept for backward compatibility.
 METHOD_SPECS = {
     "pure_grpo": {"recipe": "none", "projection_mode": "none", "pg_loss_coef": 1.0},
+    "arm2_s60_to_grpo": {"recipe": "none", "projection_mode": "none", "pg_loss_coef": 1.0},
     "pure_grpo_proj": {"recipe": "none", "projection_mode": "proj_grpo", "pg_loss_coef": 1.0},
     "pure_opsd": {"recipe": "skillsd", "projection_mode": "none", "pg_loss_coef": 0.0},
     "skillsd_base": {"recipe": "skillsd", "projection_mode": "none", "pg_loss_coef": 1.0},
+    "grpo_opsd_filler": {
+        "recipe": "skillsd",
+        "projection_mode": "none",
+        "pg_loss_coef": 1.0,
+        "teacher_skill_mode": "filler",
+    },
     "skillsd_shuffled": {"recipe": "skillsd", "projection_mode": "none", "teacher_skill_mode": "shuffled"},
     "teacher_free_k1": {"recipe": "teacher_free_k1", "projection_mode": "none"},
     "teacher_free_randsign": {"recipe": "teacher_free_randsign", "projection_mode": "none"},

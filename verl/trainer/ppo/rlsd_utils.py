@@ -7,7 +7,232 @@ from typing import Dict, List, Optional
 # Resolve skill assets relative to the installed source tree.
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-VALID_TEACHER_SKILL_MODES = ("matched", "shuffled")
+VALID_TEACHER_SKILL_MODES = ("matched", "shuffled", "filler")
+
+# Neutral non-WebShop encyclopedia prose for length-matched filler teacher control.
+# Strictly zero overlap with WebShop shopping instructions, UI buttons, or skill keywords.
+NEUTRAL_FILLER_PARAGRAPHS: List[str] = [
+    (
+        "Continental river deltas form wherever sediment-laden freshwater channels meet a slower-moving "
+        "coastal basin, gradually depositing sand, silt, and clay in layered lobes that shift over centuries. "
+        "As distributary branches migrate laterally, older levees subside beneath tidal marshes while newly "
+        "active channels extend seaward across shallow estuarine shelves. Hydrologists measure suspended load, "
+        "salinity gradients, and seasonal discharge pulses to map how barrier islands stabilize shoreline profiles."
+    ),
+    (
+        "Atmospheric refraction bends incoming starlight slightly toward the local zenith as photons pass "
+        "from vacuum into progressively denser layers of dry nitrogen and oxygen. Near the astronomical horizon, "
+        "the cumulative angular displacement reaches roughly thirty-four arcminutes, making celestial bodies "
+        "appear marginally higher than their geometric positions. Observatories adjust telescope pointing tables "
+        "using ambient barometric pressure, air temperature, and relative humidity logged at the dome aperture."
+    ),
+    (
+        "Sedimentary limestone caves develop when rainwater absorbs carbon dioxide from soil pores, forming "
+        "dilute carbonic acid that slowly dissolves fractures along horizontal bedding planes. Over tens of "
+        "thousands of years, percolating groundwater widens hairline joints into branching phreatic conduits "
+        "and vaulted chambers. When regional water tables drop, dripping mineral-rich films precipitate calcite "
+        "speleothems whose growth bands preserve paleoclimate records of past rainfall intensity."
+    ),
+    (
+        "Oceanic thermohaline circulation transports thermal energy across hemispheric basins through subtle "
+        "density contrasts driven by cooling and brine rejection in high-latitude seas. Dense abyssal water "
+        "masses sink along continental slopes and creep equatorward beneath warmer intermediate strata, taking "
+        "centuries to complete a full overturning loop. Deep mooring arrays track potential temperature, "
+        "dissolved oxygen, and acoustic current velocities to quantify basin-scale mixing rates."
+    ),
+    (
+        "Alpine conifer forests exhibit distinct elevational zonation shaped by snowpack duration, winter "
+        "wind exposure, and growing-season soil temperatures. Near the upper timberline, stunted krummholz "
+        "stands grow horizontally along leeward rock ridges where drifting snow shields needles from desiccation. "
+        "Dendrochronologists analyze annual ring widths and latewood cell density to reconstruct multi-century "
+        "shifts in summer warmth and mountain moisture availability."
+    ),
+    (
+        "Acoustic resonance in closed cylindrical pipes depends on boundary conditions at each end as well as "
+        "the local speed of sound through the enclosed gas column. Longitudinal pressure waves reflect at rigid "
+        "stops with phase preservation and at open ends with phase inversion, establishing discrete harmonic "
+        "overtone series. Viscothermal damping along the inner wall slightly lowers resonant frequencies relative "
+        "to idealized lossless wave predictions."
+    ),
+    (
+        "Basaltic lava tubes originate when the exposed surface of a fast-flowing pahoehoe stream cools into a "
+        "solid crust while molten magma continues moving underneath. Because solidified vesicular rock acts as "
+        "an effective thermal insulator, internal lava retains low viscosity and travels many kilometers down "
+        "gentle volcanic flanks before draining away to leave hollow subterranean tunnels. Field geologists trace "
+        "collapsed skylight openings to chart historic eruptive pathways."
+    ),
+    (
+        "Cartographic map projections inevitably balance trade-offs among area preservation, local angular "
+        "conformity, and distance fidelity whenever a curved planetary ellipsoid is flattened onto a plane. "
+        "Conformal cylindrical grids maintain true compass bearings over short segments while exaggerating "
+        "polar territories, whereas equal-area sinusoidal and Mollweide grids preserve surface proportions at "
+        "the expense of oblique shear near high-latitude margins."
+    ),
+    (
+        "Glacial varves accumulate on the floors of proglacial lakes as paired seasonal laminae that record "
+        "annual meltwater cycles. During spring and summer runoff, vigorous inflow currents carry coarse pale "
+        "silt across the lakebed, while winter ice cover quiets the water column so fine dark clay particles "
+        "settle slowly out of suspension. Counting successive light-and-dark couplets in sediment cores provides "
+        "high-resolution chronologies of ice-sheet retreat."
+    ),
+    (
+        "Tidal bores propagate upstream along funnel-shaped estuaries whenever an incoming spring tide meets "
+        "a shallow, gently sloping river channel. Friction slows the leading edge of the flood wave while deeper "
+        "water behind it advances faster, steepening the front into a breaking roller or train of smooth undular "
+        "waves. Coastal engineers model channel bathymetry and river discharge to forecast bore amplitude and speed."
+    ),
+    (
+        "Eolian sand dunes migrate downwind through saltation, a hopping transport process in which wind gusts "
+        "lift quartz grains a few centimeters off the bed before gravity returns them to impact neighboring particles. "
+        "Crescentic barchans form where sand supply is limited and winds blow steadily from one direction, whereas "
+        "star dunes build pyramidal ridges under seasonally reversing wind regimes. Grain-size sorting along slip "
+        "faces creates steeply inclined cross-bedding visible in ancient sandstone cliffs."
+    ),
+    (
+        "High-altitude cirrus clouds consist almost entirely of hexagonal ice crystals nucleated at temperatures "
+        "below minus forty degrees Celsius in the upper troposphere. Because thin ice layers transmit incoming "
+        "shortwave solar radiation efficiently while absorbing and re-emitting outgoing longwave infrared radiation, "
+        "their net radiative effect depends strongly on optical thickness, crystal habit, and solar zenith angle. "
+        "Lidar ceilometers measure backscatter depolarization ratios to distinguish planar plates from hollow columns."
+    ),
+    (
+        "Metamorphic foliation develops when buried crustal rocks undergo sustained differential stress and "
+        "elevated temperatures deep within mountain belts. Platy silicate minerals such as muscovite, biotite, "
+        "and chlorite recrystallize perpendicular to the principal compression axis, imparting planar cleavage "
+        "that transitions progressively from fine-grained slate to glossy phyllite, coarse schist, and banded gneiss. "
+        "Mineral assemblages serve as natural barometers and thermometers for reconstructing tectonic burial histories."
+    ),
+    (
+        "Boreal peatlands sequester carbon over millennia because waterlogged, acidic, and oxygen-poor soils "
+        "dramatically slow microbial decomposition of sphagnum moss and sedge litter. As partially decayed organic "
+        "matter builds upward above the surrounding mineral terrain, raised bogs become solely rainwater-fed "
+        "ecosystems with specialized nutrient-conserving flora. Peat cores preserve stratified pollen grains and "
+        "microscopic volcanic tephra horizons useful for regional ecological dating."
+    ),
+    (
+        "Planetary magnetic fields generated by convective dynamos in electrically conducting fluid cores deflect "
+        "charged solar-wind particles into vast tear-shaped magnetospheres. Upstream of the magnetopause, supersonic "
+        "plasma decelerates abruptly across a standing bow shock, heating ions and compressing interplanetary "
+        "magnetic field lines. Magnetometer networks at high latitudes monitor geomagnetic substorms driven by "
+        "dayside magnetic reconnection and nightside magnetotail current disruption."
+    ),
+    (
+        "Karst springs emerge where subterranean conduits intersect valley floors or impermeable shale strata, "
+        "producing abrupt surges in discharge following regional rainstorms. Dye-tracing experiments using benign "
+        "fluorescent tracers reveal underground flow velocities, catchment divides, and residence-time distributions "
+        "that differ markedly from surface watershed boundaries. Continuous conductivity loggers track how quickflow "
+        "pulses displace older, mineral-equilibrated fissure water stored within the limestone matrix."
+    ),
+    (
+        "Estuarine salt marshes buffer coastal lowlands by trapping suspended mud around dense cordgrass stems "
+        "and dissipating incoming wind-wave energy across gently sloping vegetated flats. Tidal creeks branch "
+        "dendritically through marsh platforms, delivering nutrients on flood tides and exporting organic detritus "
+        "on ebb tides. Vertical accretion rates measured against feldspar marker horizons indicate whether marsh "
+        "surfaces keep pace with gradual relative sea-level rise."
+    ),
+    (
+        "Seismic surface waves travel along Earth's outer crust at lower speeds than compressional and shear body "
+        "waves, yet their slower geometric spreading allows them to dominate distant seismograms. Dispersion occurs "
+        "because longer-period surface waves sample deeper, faster mantle strata while shorter-period oscillations "
+        "remain sensitive to shallower crustal layers. Geophysicists invert group and phase velocity dispersion "
+        "curves across continental arrays to image lithospheric thickness and seismic anisotropy."
+    ),
+    (
+        "Alluvial fans spread radially outward where steep mountain canyons exit abruptly onto wide, low-gradient "
+        "piedmont basins. Sudden loss of channel confinement reduces flow competence, depositing poorly sorted "
+        "boulders near the canyon apex and progressively finer gravel and sand toward the distal apron. Alternating "
+        "debris-flow levees and braided sheetflood deposits build layered fan surfaces that shift whenever an "
+        "incised feeder channel avulses during intense cloudbursts."
+    ),
+    (
+        "Optical interference coatings on astronomical mirrors rely on alternating quarter-wave dielectric films "
+        "whose refractive indices produce constructive reflection across targeted spectral bands. Thin-film vacuum "
+        "deposition chambers monitor layer thickness with quartz crystal microbalances and narrowband transmittance "
+        "sensors to hold uniformity within a few nanometers across meter-scale substrates. Careful thermal annealing "
+        "relieves intrinsic film stress and reduces scattered stray light."
+    ),
+]
+
+
+class FillerMatcher:
+    """Build neutral non-WebShop filler text wrapped in the exact same
+    ``[Privileged Skill Information]\\n{filler}\\n\\n`` prefix, matched to the exact
+    token count of ``skill_text`` (asserting ``|tok_diff| <= 2`` on both prefix and full prompt).
+    """
+
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        self._base_words: List[str] = " ".join(NEUTRAL_FILLER_PARAGRAPHS).split()
+        self._words: List[str] = list(self._base_words) * 8
+        self._cache: Dict[int, str] = {}
+
+    def _prefix_tok_len(self, body: str) -> int:
+        prefix = f"[Privileged Skill Information]\n{body}\n\n"
+        return len(self.tokenizer.encode(prefix, add_special_tokens=False))
+
+    def _ensure_capacity(self, target_len: int) -> None:
+        while self._prefix_tok_len(" ".join(self._words)) < target_len + 128:
+            self._words.extend(self._base_words)
+
+    def get_filler_text(self, target_skill_text: str) -> str:
+        target_len = self._prefix_tok_len(target_skill_text)
+        if target_len in self._cache:
+            return self._cache[target_len]
+
+        self._ensure_capacity(target_len)
+
+        # Binary search for the largest word prefix with token length <= target_len
+        lo, hi = 1, len(self._words)
+        best_le_k = 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            clen = self._prefix_tok_len(" ".join(self._words[:mid]))
+            if clen <= target_len:
+                best_le_k = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        cur_text = " ".join(self._words[:best_le_k]).strip()
+        cur_len = self._prefix_tok_len(cur_text)
+
+        # Step forward by single-token neutral words until exact token match (diff == 0)
+        pad_cycle = ("and", "of", "in", "the", "to", "by", "as", "on", "at", "or")
+        step_i = 0
+        best_text = cur_text
+        best_diff = abs(cur_len - target_len)
+        while cur_len < target_len and step_i < 32:
+            cand = f"{cur_text} {pad_cycle[step_i % len(pad_cycle)]}"
+            clen = self._prefix_tok_len(cand)
+            diff = abs(clen - target_len)
+            if diff < best_diff:
+                best_diff = diff
+                best_text = cand
+            cur_text = cand
+            cur_len = clen
+            step_i += 1
+            if best_diff == 0:
+                break
+
+        if best_diff > 2:
+            raise AssertionError(
+                f"FillerMatcher failed to match target prefix len={target_len}: best_diff={best_diff}"
+            )
+        self._cache[target_len] = best_text
+        return best_text
+
+    def build_filler_prompt_str(self, skill_text: str, student_prompt_str: str):
+        filler_text = self.get_filler_text(skill_text)
+        filler_prompt = f"[Privileged Skill Information]\n{filler_text}\n\n{student_prompt_str}"
+        teacher_prompt = f"[Privileged Skill Information]\n{skill_text}\n\n{student_prompt_str}"
+        t_len = len(self.tokenizer.encode(teacher_prompt, add_special_tokens=False))
+        f_len = len(self.tokenizer.encode(filler_prompt, add_special_tokens=False))
+        tok_diff = f_len - t_len
+        if abs(tok_diff) > 2:
+            raise AssertionError(
+                f"Full prompt filler tok_diff={tok_diff} exceeds +-2 (teacher={t_len}, filler={f_len})"
+            )
+        return filler_prompt, filler_text, tok_diff
 
 
 def resolve_skills_dir(skills_dir: str) -> str:

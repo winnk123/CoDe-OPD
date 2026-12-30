@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Verify Stage A training & evaluation deliverables for one run directory."""
+from __future__ import annotations
+
 import argparse
 import json
 import math
@@ -7,7 +9,14 @@ from pathlib import Path
 import sys
 
 
-def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method: str) -> int:
+def check_run(
+    output_dir: Path,
+    expected_steps: int,
+    expected_gpus: int,
+    method: str,
+    required_ckpt_steps: list[int] | None = None,
+    require_eval: bool = False,
+) -> int:
     errors = []
     warnings = []
 
@@ -77,6 +86,17 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
                 for req_key in ("actor/cov_opsd_alpha", "actor/cov_opsd_dec_count"):
                     if req_key not in train_rows[-1]:
                         errors.append(f"Missing {req_key} in metrics.jsonl")
+            if method == "grpo_opsd_filler" and train_rows:
+                if train_rows[-1].get("actor/teacher_skill_filler") != 1.0:
+                    errors.append(
+                        f"Expected actor/teacher_skill_filler == 1.0 for grpo_opsd_filler, got {train_rows[-1].get('actor/teacher_skill_filler')}"
+                    )
+                if "actor/teacher_filler_max_tok_diff" not in train_rows[-1]:
+                    errors.append("Missing actor/teacher_filler_max_tok_diff in metrics.jsonl")
+                else:
+                    max_diff = max(float(r.get("actor/teacher_filler_max_tok_diff", 0.0)) for r in train_rows)
+                    if max_diff > 2.0:
+                        errors.append(f"teacher_filler_max_tok_diff exceeded 2 tokens: max={max_diff}")
             if method == "skillsd_cord" and train_rows:
                 if "actor/cord_cosine" not in train_rows[-1]:
                     errors.append("Missing actor/cord_cosine in metrics.jsonl")
@@ -85,8 +105,11 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
             if train_rows and "actor/actual_entropy_drift" not in train_rows[-1]:
                 warnings.append("Missing actor/actual_entropy_drift in metrics.jsonl")
 
-    # 2. Mandatory checkpoints: Step 60 and Step 150 (or expected_steps)
-    required_ckpts = sorted({60, expected_steps}) if expected_steps >= 60 else [expected_steps]
+    # 2. Mandatory checkpoints
+    if required_ckpt_steps:
+        required_ckpts = sorted(set(required_ckpt_steps))
+    else:
+        required_ckpts = sorted({60, expected_steps}) if expected_steps >= 60 else [expected_steps]
     for step in required_ckpts:
         actor_dir = output_dir / "checkpoints" / f"global_step_{step}" / "actor"
         if not actor_dir.is_dir():
@@ -103,11 +126,16 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
     # 3. Final evaluation deliverables
     eval_runs = sorted((output_dir / "runs").glob("evaluate-*")) if (output_dir / "runs").is_dir() else []
     if not eval_runs:
-        warnings.append("No runs/evaluate-* found yet (run scripts/evaluate.sh after training completes)")
+        msg = "No runs/evaluate-* found yet (run scripts/evaluate.sh after training completes)"
+        if require_eval:
+            errors.append(msg)
+        else:
+            warnings.append(msg)
     else:
         eval_dir = eval_runs[-1] / "evaluation"
         summary_file = eval_dir / "summary.json"
         per_pass_file = eval_dir / "per_pass.json"
+        traces_dir = eval_dir / "traces"
         if not summary_file.is_file() or not per_pass_file.is_file():
             errors.append(f"Missing summary.json or per_pass.json in {eval_dir}")
         else:
@@ -116,6 +144,9 @@ def check_run(output_dir: Path, expected_steps: int, expected_gpus: int, method:
                 warnings.append(f"Expected num_passes=4 in summary.json, got {summary.get('num_passes')}")
             sr = summary.get("metrics", {}).get("val/success_rate", {})
             print(f"[INFO] Final eval ({eval_runs[-1].name}): val/success_rate={sr}")
+        trace_files = sorted(traces_dir.glob("*.jsonl")) if traces_dir.is_dir() else []
+        if not trace_files:
+            errors.append(f"Missing evaluation/traces/*.jsonl in {eval_dir}")
 
     for w in warnings:
         print(f"[WARN] {w}")
@@ -134,9 +165,11 @@ def main():
         "--method",
         choices=(
             "pure_grpo",
+            "arm2_s60_to_grpo",
             "pure_grpo_proj",
             "pure_opsd",
             "skillsd_base",
+            "grpo_opsd_filler",
             "skillsd_shuffled",
             "teacher_free_k1",
             "teacher_free_randsign",
@@ -164,8 +197,28 @@ def main():
     )
     p.add_argument("--steps", type=int, default=150)
     p.add_argument("--gpus", type=int, default=8)
+    p.add_argument(
+        "--required-ckpt-steps",
+        default="",
+        help="Optional comma-separated checkpoint step numbers to verify (e.g. 30,60,90,120,150).",
+    )
+    p.add_argument(
+        "--require-eval",
+        action="store_true",
+        help="Fail verification if runs/evaluate-* is missing (prevents skipping eval on resume).",
+    )
     args = p.parse_args()
-    sys.exit(check_run(args.output_dir.resolve(), args.steps, args.gpus, args.method))
+    req_steps = [int(x.strip()) for x in args.required_ckpt_steps.split(",") if x.strip()] or None
+    sys.exit(
+        check_run(
+            args.output_dir.resolve(),
+            args.steps,
+            args.gpus,
+            args.method,
+            required_ckpt_steps=req_steps,
+            require_eval=args.require_eval,
+        )
+    )
 
 
 if __name__ == "__main__":

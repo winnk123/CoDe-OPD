@@ -4,7 +4,7 @@ import torch
 
 from verl import DataProto
 from verl.trainer.ppo.ray_trainer import RayPPOTrainer
-from verl.trainer.ppo.rlsd_utils import SkillProvider
+from verl.trainer.ppo.rlsd_utils import FillerMatcher, SkillProvider
 from verl.utils.model import compute_position_id_with_mask
 
 
@@ -14,6 +14,8 @@ def build_teacher_batch(
     tokenizer,
     max_prompt_length: int,
     truncation: str = "error",
+    filler_matcher: FillerMatcher = None,
+    stats_out: dict = None,
 ):
     """
     Build a teacher batch by prepending privileged skill info to each sample's prompt.
@@ -23,19 +25,18 @@ def build_teacher_batch(
     then re-tokenize to get teacher input_ids/attention_mask/position_ids.
     The responses remain unchanged.
 
-    Args:
-        batch: The original student batch with prompts and responses.
-        skill_provider: SkillProvider instance for loading skills.
-        tokenizer: The tokenizer.
-        max_prompt_length: Maximum prompt length.
-        truncation: Truncation mode.
-
-    Returns:
-        teacher_batch: A DataProto with modified input_ids/attention_mask/position_ids
-            but the same responses, suitable for computing teacher log probs.
+    When ``skill_provider.teacher_skill_mode == "filler"``, replaces ``skill_text``
+    with length-matched neutral non-WebShop encyclopedia prose via ``FillerMatcher``
+    (asserting ``|tok_diff| <= 2`` per turn) wrapped in the exact same
+    ``[Privileged Skill Information]\\n{filler}\\n\\n`` prefix.
     """
     bs = batch.batch["input_ids"].size(0)
     response_length = batch.batch["responses"].size(1)
+
+    use_filler = getattr(skill_provider, "teacher_skill_mode", "matched") == "filler"
+    if use_filler and filler_matcher is None:
+        filler_matcher = FillerMatcher(tokenizer)
+    max_abs_tok_diff = 0
 
     teacher_input_ids_list = []
     teacher_attention_mask_list = []
@@ -79,9 +80,15 @@ def build_teacher_batch(
         else:
             skill_text = skill_provider.get_privileged_info_from_prompt(prompt_text)
 
-        # Construct teacher prompt: prepend skill as a system message
-        skill_prefix = f"[Privileged Skill Information]\n{skill_text}\n\n"
-        teacher_prompt_text = skill_prefix + prompt_text
+        # Construct teacher prompt: prepend skill (or length-matched neutral filler) as a system message
+        if use_filler:
+            teacher_prompt_text, _, tok_diff = filler_matcher.build_filler_prompt_str(skill_text, prompt_text)
+            abs_diff = abs(int(tok_diff))
+            if abs_diff > max_abs_tok_diff:
+                max_abs_tok_diff = abs_diff
+        else:
+            skill_prefix = f"[Privileged Skill Information]\n{skill_text}\n\n"
+            teacher_prompt_text = skill_prefix + prompt_text
 
         # Tokenize the teacher prompt
         teacher_prompt_ids = tokenizer.encode(teacher_prompt_text, add_special_tokens=False)
@@ -130,6 +137,11 @@ def build_teacher_batch(
         },
     )
 
+    if stats_out is not None:
+        stats_out.clear()
+        if use_filler:
+            stats_out["teacher_filler_max_tok_diff"] = float(max_abs_tok_diff)
+
     return teacher_batch
 
 
@@ -141,6 +153,15 @@ class RLSDRayTrainer(RayPPOTrainer):
     def __init__(self, *args, skill_provider: SkillProvider = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.skill_provider = skill_provider
+        self._filler_matcher = None
+        self._last_teacher_batch_stats = {}
+
+    def _get_filler_matcher(self):
+        if getattr(self.skill_provider, "teacher_skill_mode", "matched") != "filler":
+            return None
+        if self._filler_matcher is None:
+            self._filler_matcher = FillerMatcher(self.tokenizer)
+        return self._filler_matcher
 
     def _compute_teacher_log_probs(self, batch: DataProto) -> torch.Tensor:
         """
@@ -153,6 +174,8 @@ class RLSDRayTrainer(RayPPOTrainer):
             tokenizer=self.tokenizer,
             max_prompt_length=self.config.data.max_prompt_length,
             truncation=self.config.data.get("truncation", "left"),
+            filler_matcher=self._get_filler_matcher(),
+            stats_out=self._last_teacher_batch_stats,
         )
 
         # Use the same actor to compute teacher log probs
