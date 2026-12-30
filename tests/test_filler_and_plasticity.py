@@ -434,9 +434,130 @@ def test_5_bare_zero_env_dry_run_launcher():
     assert "GPUS=8 | TP=1 | MICRO_BS=4 | LOGPROB_BS=8 | MEM=0.55" in out
     assert "param_offload=0, optimizer_offload=0" in out
     assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop" in out
+    assert "LIVE_UPLOAD=1 (interval=600s)" in out
     assert '"+algorithm.cord.teacher_skill_mode": "filler"' in out
     assert '"trainer.resume_mode": "disable"' in out
     assert '"trainer.total_epochs": 150' in out
     assert '"trainer.total_epochs": 90' in out
     assert '"data.val_batch_size": 500' in out
     assert '"trainer.val_repeat_n": 4' in out
+
+
+def test_6_live_upload_token_compat_and_watcher_lifecycle():
+    """Verify MODELSCOPE_TOKEN fallback, live watcher pack/skip/update/shutdown, and zero orphan PIDs."""
+    import tarfile
+
+    launcher = ROOT / "scripts" / "run_webshop_filler_and_plasticity.sh"
+
+    # (a) MODELSCOPE_TOKEN fallback in export_hf_and_upload.py and launcher DRY_RUN=1
+    spec = importlib.util.spec_from_file_location("export_hf_and_upload", str(ROOT / "scripts" / "export_hf_and_upload.py"))
+    export_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(export_mod)
+
+    old_api = os.environ.pop("MODELSCOPE_API_TOKEN", None)
+    old_tok = os.environ.pop("MODELSCOPE_TOKEN", None)
+    try:
+        os.environ["MODELSCOPE_TOKEN"] = "fallback_tok_123"
+        assert export_mod.resolve_modelscope_token() == "fallback_tok_123"
+        os.environ["MODELSCOPE_API_TOKEN"] = "primary_tok_456"
+        assert export_mod.resolve_modelscope_token() == "primary_tok_456"
+    finally:
+        os.environ.pop("MODELSCOPE_API_TOKEN", None)
+        os.environ.pop("MODELSCOPE_TOKEN", None)
+        if old_api is not None:
+            os.environ["MODELSCOPE_API_TOKEN"] = old_api
+        if old_tok is not None:
+            os.environ["MODELSCOPE_TOKEN"] = old_tok
+
+    clean_env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "USER", "SHELL", "LANG", "LC_ALL")}
+    clean_env["DRY_RUN"] = "1"
+    clean_env["PYTHON_BIN"] = sys.executable
+    clean_env["MODELSCOPE_TOKEN"] = "tok_compat_check"
+    proc_tok = subprocess.run(["bash", str(launcher)], cwd=str(ROOT), env=clean_env, capture_output=True, text=True)
+    assert proc_tok.returncode == 0
+    assert "MODELSCOPE_REPO  : zcy12333/CoDe-OPD-StageA-WebShop (token_set=yes)" in proc_tok.stdout
+    assert "LIVE_UPLOAD=1 (interval=600s)" in proc_tok.stdout
+
+    # (b) End-to-end live watcher test with stub uploader script (zero network calls)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        out_base = tmp_path / "out_base"
+        out_root = out_base / "qwen2.5-3b-instruct_webshop_s0"
+        arm_dir = out_root / "grpo_opsd_filler"
+        train_dir = arm_dir / "runs" / "train-20261230"
+        train_dir.mkdir(parents=True)
+        (train_dir / "metrics.jsonl").write_text('{"step": 1, "loss": 0.5}\n', encoding="utf-8")
+        (train_dir / "run.log").write_text("step 1 ok\n", encoding="utf-8")
+
+        upload_log = tmp_path / "stub_uploads.jsonl"
+        stub_uploader = tmp_path / "stub_uploader.py"
+        stub_uploader.write_text(
+            "import json, os, sys\n"
+            f"log_path = {str(upload_log)!r}\n"
+            "with open(log_path, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'argv': sys.argv[1:], 'token': os.environ.get('MODELSCOPE_API_TOKEN', '')}) + '\\n')\n",
+            encoding="utf-8",
+        )
+
+        # Harness bash script sources launcher helpers, starts watcher (interval=1s),
+        # verifies: upload #1 -> unchanged skip -> metrics update -> upload #2 -> clean stop (0 orphan PIDs).
+        harness = f"""
+set -euo pipefail
+export LIVE_UPLOAD_TEST_ONLY=1
+export OUT_ROOT_BASE="{out_base}"
+export MODELSCOPE_TOKEN="stub_secret_token"
+export LIVE_UPLOAD=1
+export LIVE_UPLOAD_INTERVAL=1
+export PYTHON_BIN="{sys.executable}"
+export EXPORT_UPLOAD_SCRIPT="{stub_uploader}"
+source "{launcher}"
+start_live_upload_watcher "grpo_opsd_filler" "{arm_dir}"
+WPID="${{LIVE_UPLOAD_PID}}"
+echo "WPID=${{WPID}}"
+# Wait for first upload (at t~1s)
+for _ in $(seq 1 30); do
+  [[ -f "{upload_log}" ]] && break
+  sleep 0.2
+done
+# Sleep past another interval with NO changes -> must skip duplicate upload
+sleep 1.6
+COUNT_AFTER_SKIP="$(wc -l < "{upload_log}" | tr -d ' ')"
+echo "COUNT_AFTER_SKIP=${{COUNT_AFTER_SKIP}}"
+# Mutate metrics.jsonl -> must trigger second upload
+echo '{{"step": 2, "loss": 0.4}}' >> "{train_dir}/metrics.jsonl"
+for _ in $(seq 1 30); do
+  [[ "$(wc -l < "{upload_log}" | tr -d ' ')" -ge 2 ]] && break
+  sleep 0.2
+done
+COUNT_AFTER_UPDATE="$(wc -l < "{upload_log}" | tr -d ' ')"
+echo "COUNT_AFTER_UPDATE=${{COUNT_AFTER_UPDATE}}"
+stop_live_upload_watcher
+if kill -0 "${{WPID}}" 2>/dev/null; then
+  echo "ORPHAN_ALIVE=1"
+  exit 1
+fi
+echo "ORPHAN_ALIVE=0"
+"""
+        proc_w = subprocess.run(["bash", "-c", harness], cwd=str(ROOT), capture_output=True, text=True, timeout=20)
+        assert proc_w.returncode == 0, f"Watcher harness failed:\nSTDOUT:\n{proc_w.stdout}\nSTDERR:\n{proc_w.stderr}"
+        assert "COUNT_AFTER_SKIP=1" in proc_w.stdout, f"Unchanged snapshot was not skipped!\n{proc_w.stdout}"
+        assert "COUNT_AFTER_UPDATE=2" in proc_w.stdout, f"Updated metrics did not trigger upload #2!\n{proc_w.stdout}"
+        assert "ORPHAN_ALIVE=0" in proc_w.stdout
+
+        records = [json.loads(line) for line in upload_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        assert len(records) == 2
+        for rec in records:
+            assert rec["token"] == "stub_secret_token"
+            argv = rec["argv"]
+            assert argv[0] == "upload"
+            assert "--repo-id" in argv and argv[argv.index("--repo-id") + 1] == "zcy12333/CoDe-OPD-StageA-WebShop"
+            assert "--commit-message" in argv and argv[argv.index("--commit-message") + 1] == "Live sync grpo_opsd_filler records"
+            assert "--hf-root" not in argv, "Live sync MUST omit --hf-root to avoid HF checkpoint contention"
+
+        live_bundle = out_root / "webshop_3b_grpo_opsd_filler_s0_live_records.tar.gz"
+        assert live_bundle.is_file()
+        with tarfile.open(live_bundle, "r:gz") as tf:
+            names = set(tf.getnames())
+            assert any(n.endswith("metrics.jsonl") for n in names)
+            assert any(n.endswith("run.log") for n in names)
+        assert (arm_dir / "live_upload.log").is_file()

@@ -42,6 +42,9 @@ Defaults (zero-env bare execution):
   TEST_FREQ=10                    (val 128 fixed goals T=0.0; final eval 500x4 T=0.4)
   SEED=0
   MODELSCOPE_REPO=zcy12333/CoDe-OPD-StageA-WebShop
+  MODELSCOPE_API_TOKEN / MODELSCOPE_TOKEN  (either env var accepted for upload/download)
+  LIVE_UPLOAD=1                   (1=periodic live record sync during training; 0=disable)
+  LIVE_UPLOAD_INTERVAL=600        (live sync interval in seconds; default 600s = 10 min)
   OUT_ROOT_BASE=./outputs/webshop_filler_plasticity
 
 Examples:
@@ -51,7 +54,7 @@ Examples:
   # 2. Run both arms on 8x H200 (higher throughput H200 profile) or 8x RTX PRO 6000 (auto/pro6000):
   export HF_HOME=/data/hf_cache
   export MODELSCOPE_CACHE=/data/modelscope_cache
-  export MODELSCOPE_API_TOKEN="<token>"
+  export MODELSCOPE_API_TOKEN="<token>"   # or export MODELSCOPE_TOKEN="<token>"
   bash scripts/run_webshop_filler_and_plasticity.sh                # auto-detects H200 vs PRO 6000
   PROFILE=h200 bash scripts/run_webshop_filler_and_plasticity.sh   # optional H200 MICRO_BS=8 profile
   PROFILE=pro6000 bash scripts/run_webshop_filler_and_plasticity.sh
@@ -72,6 +75,7 @@ for arg in "$@"; do
 done
 
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
+EXPORT_UPLOAD_SCRIPT="${EXPORT_UPLOAD_SCRIPT:-${REPO_ROOT}/scripts/export_hf_and_upload.py}"
 
 # --- Core Experiment Defaults (Strictly Aligned) ---
 export TASK="${TASK:-webshop}"
@@ -107,13 +111,21 @@ export ARM2_STEPS="${ARM2_STEPS:-90}"
 export EXPORT_STEPS_ARM2="${EXPORT_STEPS_ARM2:-30 60 90}"
 
 # --- Upload Target & Execution Flags ---
+export MODELSCOPE_API_TOKEN="${MODELSCOPE_API_TOKEN:-${MODELSCOPE_TOKEN:-}}"
 export MODELSCOPE_REPO="${MODELSCOPE_REPO:-zcy12333/CoDe-OPD-StageA-WebShop}"
+export LIVE_UPLOAD="${LIVE_UPLOAD:-1}"
+export LIVE_UPLOAD_INTERVAL="${LIVE_UPLOAD_INTERVAL:-600}"
 DRY_RUN="${DRY_RUN:-0}"
 SKIP_EVAL="${SKIP_EVAL:-0}"
 SKIP_PREFLIGHT="${SKIP_PREFLIGHT:-0}"
 RESUME_SKIP_DONE="${RESUME_SKIP_DONE:-1}"
 AUTO_SETUP_WEBSHOP="${AUTO_SETUP_WEBSHOP:-1}"
 EXPORT_HF="${EXPORT_HF:-1}"
+
+if ! [[ "${LIVE_UPLOAD_INTERVAL}" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ERROR: LIVE_UPLOAD_INTERVAL must be a positive integer (seconds), got '${LIVE_UPLOAD_INTERVAL}'." >&2
+  exit 1
+fi
 
 if [[ "${TASK}" != "webshop" ]]; then
   echo "ERROR: This two-arm experiment launcher is locked to TASK=webshop (got TASK='${TASK}')." >&2
@@ -226,11 +238,12 @@ echo "SEED / TEST_FREQ : ${SEED} / ${TEST_FREQ} (val=${VAL_BATCH_SIZE}, final ev
 echo "HF_HOME          : ${HF_HOME}"
 echo "MODELSCOPE_CACHE : ${MODELSCOPE_CACHE}"
 echo "MODELSCOPE_REPO  : ${MODELSCOPE_REPO} (token_set=$( [[ -n "${MODELSCOPE_API_TOKEN:-}" ]] && echo yes || echo no ))"
+echo "LIVE_UPLOAD      : LIVE_UPLOAD=${LIVE_UPLOAD} (interval=${LIVE_UPLOAD_INTERVAL}s)"
 echo "OUT_ROOT         : ${OUT_ROOT}"
 echo "DRY_RUN          : ${DRY_RUN}"
 echo "============================================================"
 
-if [[ "${DRY_RUN}" != "1" && "${SKIP_PREFLIGHT}" != "1" ]]; then
+if [[ "${DRY_RUN}" != "1" && "${SKIP_PREFLIGHT}" != "1" && "${LIVE_UPLOAD_TEST_ONLY:-0}" != "1" ]]; then
   echo ""
   echo "[Preflight 1/4] Checking GPUs, Blackwell/NVLink env, disk space, and Python/Java packages..."
   nvidia-smi --query-gpu=index,name,memory.free,memory.total --format=csv,noheader
@@ -329,6 +342,158 @@ elif [[ "${DRY_RUN}" != "1" ]]; then
   export WEBSHOP_INDEX="${WEBSHOP_INDEX:-${WEBSHOP_DATA}/indexes}"
 fi
 
+LIVE_UPLOAD_PID=""
+
+stop_live_upload_watcher() {
+  if [[ -n "${LIVE_UPLOAD_PID}" ]]; then
+    if kill -0 "${LIVE_UPLOAD_PID}" 2>/dev/null; then
+      kill "${LIVE_UPLOAD_PID}" 2>/dev/null || true
+      wait "${LIVE_UPLOAD_PID}" 2>/dev/null || true
+    fi
+    LIVE_UPLOAD_PID=""
+  fi
+}
+
+cleanup_on_exit() {
+  stop_live_upload_watcher
+}
+trap cleanup_on_exit EXIT INT TERM
+
+_live_upload_once() {
+  local arm="$1"
+  local arm_dir="$2"
+  local live_bundle="$3"
+  local state_file="$4"
+
+  [[ -d "${arm_dir}" ]] || return 0
+
+  local list_file="${live_bundle}.files"
+  local fp=""
+  fp="$("${PYTHON_BIN}" - "${OUT_ROOT}" "${arm}" "${list_file}" << 'PYEOF'
+import os, sys
+from pathlib import Path
+
+out_root = Path(sys.argv[1])
+arm = sys.argv[2]
+list_file = Path(sys.argv[3])
+arm_dir = out_root / arm
+if not arm_dir.is_dir():
+    sys.exit(0)
+
+exact_names = {
+    "metrics.jsonl",
+    "summary.json",
+    "per_pass.json",
+    "config.json",
+    "command.txt",
+    "provenance.json",
+    "run.log",
+}
+matches = []
+for dirpath, _, filenames in os.walk(arm_dir):
+    rel_dir = Path(dirpath).relative_to(out_root)
+    if len(rel_dir.parts) > 7:
+        continue
+    is_traces = len(rel_dir.parts) >= 2 and rel_dir.parts[-2:] == ("evaluation", "traces")
+    for fn in filenames:
+        if fn in exact_names or (is_traces and fn.endswith(".jsonl")):
+            p = Path(dirpath) / fn
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            rel = str(p.relative_to(out_root))
+            matches.append((rel, st.st_size, st.st_mtime_ns))
+
+matches.sort(key=lambda x: x[0])
+if not matches:
+    sys.exit(0)
+
+list_file.write_bytes(b"\x00".join(rel.encode("utf-8") for rel, _, _ in matches) + b"\x00")
+print("|".join(f"{rel}:{sz}:{mt}" for rel, sz, mt in matches))
+PYEOF
+)" || return 0
+
+  if [[ -z "${fp}" ]]; then
+    return 0
+  fi
+
+  local prev_fp=""
+  [[ -f "${state_file}" ]] && prev_fp="$(cat "${state_file}" 2>/dev/null || true)"
+  if [[ "${fp}" == "${prev_fp}" ]]; then
+    return 0
+  fi
+
+  local tar_rc=0
+  if tar --version 2>/dev/null | grep -qi "gnu"; then
+    (cd "${OUT_ROOT}" && tar --ignore-failed-read --warning=no-file-changed --null -czf "${live_bundle}.tmp" --files-from="${list_file}") || tar_rc=$?
+    if [[ "${tar_rc}" -ne 0 && "${tar_rc}" -ne 1 ]]; then
+      echo "[live_upload][WARN] $(date -u +%FT%TZ) tar failed (rc=${tar_rc}) for ${arm}; will retry next interval."
+      rm -f "${live_bundle}.tmp" "${list_file}"
+      return 0
+    fi
+  else
+    (cd "${OUT_ROOT}" && tar --null -czf "${live_bundle}.tmp" -T "${list_file}") || tar_rc=$?
+    if [[ "${tar_rc}" -ne 0 ]]; then
+      echo "[live_upload][WARN] $(date -u +%FT%TZ) tar failed (rc=${tar_rc}) for ${arm}; will retry next interval."
+      rm -f "${live_bundle}.tmp" "${list_file}"
+      return 0
+    fi
+  fi
+  rm -f "${list_file}"
+
+  if [[ ! -s "${live_bundle}.tmp" ]]; then
+    rm -f "${live_bundle}.tmp"
+    return 0
+  fi
+  mv -f "${live_bundle}.tmp" "${live_bundle}"
+
+  echo "[live_upload] $(date -u +%FT%TZ) Uploading live records for ${arm} -> ${MODELSCOPE_REPO} ($(basename "${live_bundle}"))"
+  if "${PYTHON_BIN}" "${EXPORT_UPLOAD_SCRIPT}" upload \
+      --repo-id "${MODELSCOPE_REPO}" \
+      --bundle "${live_bundle}" \
+      --commit-message "Live sync ${arm} records"; then
+    printf '%s' "${fp}" > "${state_file}"
+    echo "[live_upload] $(date -u +%FT%TZ) Sync succeeded for ${arm}."
+  else
+    echo "[live_upload][WARN] $(date -u +%FT%TZ) Upload failed for ${arm}; training continues unaffected."
+  fi
+}
+
+start_live_upload_watcher() {
+  local arm="$1"
+  local arm_dir="$2"
+  local live_bundle="${OUT_ROOT}/webshop_3b_${arm}_s${SEED}_live_records.tar.gz"
+  local state_file="${arm_dir}/.live_upload_last_fp"
+  local log_file="${arm_dir}/live_upload.log"
+
+  stop_live_upload_watcher
+  if [[ "${DRY_RUN}" == "1" || "${LIVE_UPLOAD}" != "1" || -z "${MODELSCOPE_API_TOKEN:-}" || -z "${MODELSCOPE_REPO:-}" ]]; then
+    return 0
+  fi
+
+  mkdir -p "${arm_dir}"
+  echo "[live_upload] Starting non-blocking live watcher for ${arm} (interval=${LIVE_UPLOAD_INTERVAL}s, repo=${MODELSCOPE_REPO}) -> ${log_file}"
+  (
+    set +e
+    _sleep_pid=""
+    trap '[[ -n "${_sleep_pid}" ]] && kill "${_sleep_pid}" 2>/dev/null || true; exit 0' TERM INT
+    echo "[live_upload] $(date -u +%FT%TZ) Watcher started (pid=$$, arm=${arm}, interval=${LIVE_UPLOAD_INTERVAL}s, repo=${MODELSCOPE_REPO})"
+    while true; do
+      sleep "${LIVE_UPLOAD_INTERVAL}" &
+      _sleep_pid=$!
+      wait "${_sleep_pid}" || break
+      _sleep_pid=""
+      _live_upload_once "${arm}" "${arm_dir}" "${live_bundle}" "${state_file}"
+    done
+  ) >> "${log_file}" 2>&1 &
+  LIVE_UPLOAD_PID=$!
+}
+
+if [[ "${LIVE_UPLOAD_TEST_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 run_arm() {
   local arm="$1"
   local arm_model=""
@@ -420,6 +585,8 @@ run_arm() {
     echo "============================================================"
     echo " >>> [TRAIN] ${arm} | model=${arm_model} | steps=${arm_steps} (GPUS=${GPUS}, TP=${TP}) -> ${arm_dir}"
     echo "============================================================"
+    start_live_upload_watcher "${arm}" "${arm_dir}"
+    local train_rc=0
     "${PYTHON_BIN}" -m cord.launch train \
       "${common_args[@]}" \
       --steps "${arm_steps}" \
@@ -428,7 +595,11 @@ run_arm() {
       --train-batch-size "${TRAIN_BATCH_SIZE}" \
       --val-batch-size "${VAL_BATCH_SIZE}" \
       --rollout-n "${ROLLOUT_N}" \
-      --logger "${LOGGER}"
+      --logger "${LOGGER}" || train_rc=$?
+    stop_live_upload_watcher
+    if [[ "${train_rc}" -ne 0 ]]; then
+      exit "${train_rc}"
+    fi
 
     if [[ "${SKIP_EVAL}" != "1" ]]; then
       echo ""

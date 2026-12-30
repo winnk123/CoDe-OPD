@@ -132,6 +132,11 @@ def _retry_upload(fn, label: str, max_attempts: int = 3) -> None:
     raise last_exc
 
 
+def resolve_modelscope_token() -> str:
+    """Read ModelScope API token from MODELSCOPE_API_TOKEN or MODELSCOPE_TOKEN."""
+    return (os.environ.get("MODELSCOPE_API_TOKEN") or os.environ.get("MODELSCOPE_TOKEN") or "").strip()
+
+
 def upload_to_modelscope(
     repo_id: str,
     token: str,
@@ -139,6 +144,7 @@ def upload_to_modelscope(
     hf_root: Path | None = None,
     private: bool = True,
     max_attempts: int = 3,
+    commit_message: str | None = None,
 ) -> None:
     """Upload lightweight summary bundle and/or merged HF checkpoints to ModelScope."""
     from modelscope.hub.api import HubApi
@@ -154,6 +160,7 @@ def upload_to_modelscope(
         print(f"[modelscope] Repo {repo_id} create skipped/exists ({exc}); continuing upload...")
 
     if bundle_path is not None and bundle_path.is_file():
+        msg = commit_message or f"Upload {bundle_path.name}"
         print(f"[modelscope] Uploading summary bundle: {bundle_path.name} -> {repo_id}")
         _retry_upload(
             lambda: api.upload_file(
@@ -162,7 +169,7 @@ def upload_to_modelscope(
                 repo_id=repo_id,
                 repo_type="model",
                 token=token,
-                commit_message=f"Upload {bundle_path.name}",
+                commit_message=msg,
             ),
             label=f"bundle {bundle_path.name}",
             max_attempts=max_attempts,
@@ -284,6 +291,7 @@ def main():
     )
     u.add_argument("--bundle", type=Path, default=None)
     u.add_argument("--hf-root", type=Path, default=None)
+    u.add_argument("--commit-message", default=None, help="Optional custom commit message for bundle upload.")
     u.add_argument("--public", action="store_true", help="Create public repo (default: private).")
 
     d = sub.add_parser("download-ckpt", help="Download and verify a merged HF checkpoint subfolder from ModelScope.")
@@ -298,9 +306,12 @@ def main():
     if args.cmd == "merge":
         merge_fsdp_to_hf(args.actor_dir.resolve(), args.out_dir.resolve())
     elif args.cmd == "upload":
-        token = os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
+        token = resolve_modelscope_token()
         if not token:
-            print("ERROR: MODELSCOPE_API_TOKEN environment variable is required for upload.", file=sys.stderr)
+            print(
+                "ERROR: MODELSCOPE_API_TOKEN (or MODELSCOPE_TOKEN) environment variable is required for upload.",
+                file=sys.stderr,
+            )
             sys.exit(1)
         upload_to_modelscope(
             repo_id=args.repo_id,
@@ -308,9 +319,10 @@ def main():
             bundle_path=args.bundle.resolve() if args.bundle else None,
             hf_root=args.hf_root.resolve() if args.hf_root else None,
             private=not args.public,
+            commit_message=args.commit_message,
         )
     elif args.cmd == "download-ckpt":
-        token = os.environ.get("MODELSCOPE_API_TOKEN", "").strip() or None
+        token = resolve_modelscope_token() or None
         ckpt_path = download_hf_checkpoint_from_modelscope(
             repo_id=args.repo_id,
             subpath=args.subpath,
